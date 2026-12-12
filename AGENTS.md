@@ -4,7 +4,7 @@ This checkout is the kingdonb/Strata fork: upstream Strata plus a few additions 
 direct chat, the built-in Strata tools). Read **[docs/FORK.md](docs/FORK.md)** first: it lists what differs from upstream and how to
 sync. The rest of this page is upstream's text; the installers and release addresses it names are upstream's.
 
-Version 0.2.29, engine 0.1.74. The public model families are
+Version 0.2.30, engine 0.1.74. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
@@ -17,7 +17,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.29-windows-x64-setup.exe`, `Strata-0.2.29-linux-x86_64.AppImage`, `Strata-0.2.28-macos-arm64.dmg`.
+  `Strata-0.2.30-windows-x64-setup.exe`, `Strata-0.2.30-linux-x86_64.AppImage`, `Strata-0.2.30-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves

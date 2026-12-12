@@ -4,7 +4,11 @@ This fork is upstream Strata plus a small set of additions. It publishes its own
 update feed, the one-line installers and the Terminal (Control) packages, tagged `-mbp.rtx.N`; every engine is upstream's
 (from v0.2.23; earlier releases carried the fork's own Inkling engine for Linux CUDA 13, see "Releasing from the fork").
 
-- Base: upstream **v0.2.29**, merged on 2026-12-08 (6 files in conflict). It brings 0.2.28 (the download service,
+- Base: upstream **v0.2.30**, merged on 2026-12-12 (1 file in conflict, `AGENTS.md`). It brings Qwen4-35B-A3B v3
+  (Compact and Balanced, with an update card that keeps v2 until asked), the main `strata` engine for a Qwen4 tier that
+  does not fit the card (NVIDIA, Intel with pictures off), q4-lite engines 0.1.79 and Control 0.1.79. Upstream's own
+  Mac packages for 0.2.30 come later; the fork builds its Mac Control from this tree as always. Upstream v0.2.29 was
+  merged on 2026-12-08 (6 files in conflict). It brings 0.2.28 (the download service,
   `strata scan`, and the "Dec 5" fixes, now with their source) and 0.2.29 (Qwen4 engines 0.1.77 for NVIDIA, Qwen's new
   MTP draft layer, DFlash2 for Qwen4 as an opt-in). `strata serve` now repairs a run config's paths at start; with
   `--engine remote` the fork does not refuse a config whose own engine files are gone, since a remote front-end does not
@@ -27,7 +31,7 @@ update feed, the one-line installers and the Terminal (Control) packages, tagged
   `tools/`; the fork's own scripts are in `tools/fork/`. The fork's five Settings strings are `s9900`-`s9904`, far
   from upstream's numbering, which took the fork's earlier numbers twice.
 - Upstream 0.2.14 removed DeepSeek V4.1-Flash from the tree. The fork follows: it has no DeepSeek either.
-- Versions: upstream's (app and Terminal 0.2.29, Control 0.1.77, `strata-q4-lite` 0.1.77 on NVIDIA, the other engines as upstream's feed lists them). The fork no longer keeps a version
+- Versions: upstream's (app and Terminal 0.2.30, Control 0.1.79, `strata-q4-lite` 0.1.79 on NVIDIA, the other engines as upstream's feed lists them). The fork no longer keeps a version
   line of its own. A fork release will add a suffix to upstream's number (owner decision, 2026-11-14).
 - Updates: a Terminal installed from a fork release reads the fork's signed feed
   (`github.com/kingdonb/Strata/releases/latest/download`, key `e52bcd0bc55781a9`), so `strata update` installs the
@@ -38,7 +42,7 @@ update feed, the one-line installers and the Terminal (Control) packages, tagged
 
 ## What the fork adds
 
-Everything else in the tree is upstream's file, byte for byte. `git diff v0.2.29 HEAD --stat` lists the whole
+Everything else in the tree is upstream's file, byte for byte. `git diff v0.2.30 HEAD --stat` lists the whole
 difference.
 
 | Addition | Where |
@@ -83,7 +87,7 @@ After a merge:
    ```
 
    Many tests fail on a Mac on pristine upstream too. Compare with the same run of the upstream tag
-   (`tools/fork/check_guarded.sh v0.2.29`) before reading a failure as the fork's.
+   (`tools/fork/check_guarded.sh v0.2.30`) before reading a failure as the fork's.
    After adding a `STRATA_*` setting to the engine, add it to `terminal/data/settings-register.json` (run
    `python tools/settings_register.py`, keep only the new entries, fill in `status`, `owner`, `note`); after adding a
    folder under `docs/bench-results`, run `python tools/bench_results_index.py` in a clean checkout.
@@ -92,7 +96,7 @@ After a merge:
    `prefix_plan_test`, `moe_sim`).
 3. Run the Qwen3.6 gates on the Mac with the model loaded. The commands are in [QWEN36_METAL.md](QWEN36_METAL.md).
 
-Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29` so far) to the fork, not every upstream tag.
+Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30` so far) to the fork, not every upstream tag.
 
 ### Names the two sides share
 
