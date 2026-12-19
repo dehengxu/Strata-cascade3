@@ -4,7 +4,12 @@ This fork is upstream Strata plus a small set of additions. It publishes its own
 update feed, the one-line installers and the Terminal (Control) packages, tagged `-mbp.rtx.N`; every engine is upstream's
 (from v0.2.23; earlier releases carried the fork's own Inkling engine for Linux CUDA 13, see "Releasing from the fork").
 
-- Base: upstream **v0.2.33**, merged on 2026-12-16 (2 files in conflict: `AGENTS.md`, `terminal/tools/strata_mcp.py`, where
+- Base: upstream **v0.2.35**, merged on 2026-12-19 (5 files in conflict: `AGENTS.md`, `app/host/server/index.mjs`, where
+  the fork's tool approval sits beside upstream's NemoChonk effort mapping; `terminal/serve/server.py`, where the fork's remote
+  engine sits beside upstream's `service_tier` and `prompt_cache_key` check; `terminal/tools/strata_mcp.py`, where the fork's
+  `--engram` sits beside `--dmtp5` and `--tokenizer`; and its test's Mac model list). It brings 0.2.34 (Qwen4 on the main
+  engine on every AMD card, `strata-q4-lite` gone from every package) and 0.2.35 (NemoChonk-Nano-95B-A7B on the new
+  `strata-nemochonk` 0.1.85 engine), Control 0.1.85. Upstream v0.2.33 was merged on 2026-12-16 (2 files in conflict: `AGENTS.md`, `terminal/tools/strata_mcp.py`, where
   the fork's installed-model index and `.strata` download check sit beside upstream's new `context_arg`). It brings 0.2.31
   (the v3 update from a 0.2.29 install, ModelScope as a source, the Mac back up to date), 0.2.32 (ISTA-DASLab's four
   K-quant builds of Qwen4; every Qwen4 build on NVIDIA, Intel Arc and the Mac runs on the main `strata` engine, and
@@ -37,7 +42,7 @@ update feed, the one-line installers and the Terminal (Control) packages, tagged
   `tools/`; the fork's own scripts are in `tools/fork/`. The fork's five Settings strings are `s9900`-`s9904`, far
   from upstream's numbering, which took the fork's earlier numbers twice.
 - Upstream 0.2.14 removed DeepSeek V4.1-Flash from the tree. The fork follows: it has no DeepSeek either.
-- Versions: upstream's (app and Terminal 0.2.33, Control 0.1.83, the main `strata` engine 0.1.83, the other engines as upstream's feed lists them). The fork no longer keeps a version
+- Versions: upstream's (app and Terminal 0.2.35, Control 0.1.85, the main `strata` engine 0.1.84 (0.1.85 on the Mac), `strata-nemochonk` 0.1.85, the other engines as upstream's feed lists them). The fork no longer keeps a version
   line of its own. A fork release will add a suffix to upstream's number (owner decision, 2026-11-14).
 - Updates: a Terminal installed from a fork release reads the fork's signed feed
   (`github.com/kingdonb/Strata/releases/latest/download`, key `e52bcd0bc55781a9`), so `strata update` installs the
@@ -48,7 +53,7 @@ update feed, the one-line installers and the Terminal (Control) packages, tagged
 
 ## What the fork adds
 
-Everything else in the tree is upstream's file, byte for byte. `git diff v0.2.33 HEAD --stat` lists the whole
+Everything else in the tree is upstream's file, byte for byte. `git diff v0.2.35 HEAD --stat` lists the whole
 difference.
 
 | Addition | Where |
@@ -93,7 +98,7 @@ After a merge:
    ```
 
    Many tests fail on a Mac on pristine upstream too. Compare with the same run of the upstream tag
-   (`tools/fork/check_guarded.sh v0.2.33`) before reading a failure as the fork's.
+   (`tools/fork/check_guarded.sh v0.2.35`) before reading a failure as the fork's.
    After adding a `STRATA_*` setting to the engine, add it to `terminal/data/settings-register.json` (run
    `python tools/settings_register.py`, keep only the new entries, fill in `status`, `owner`, `note`); after adding a
    folder under `docs/bench-results`, run `python tools/bench_results_index.py` in a clean checkout.
@@ -102,7 +107,7 @@ After a merge:
    `prefix_plan_test`, `moe_sim`).
 3. Run the Qwen3.6 gates on the Mac with the model loaded. The commands are in [QWEN36_METAL.md](QWEN36_METAL.md).
 
-Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30`, `v0.2.33` so far) to the fork, not every upstream tag.
+Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30`, `v0.2.33`, `v0.2.34`, `v0.2.35` so far) to the fork, not every upstream tag.
 
 ### Names the two sides share
 
