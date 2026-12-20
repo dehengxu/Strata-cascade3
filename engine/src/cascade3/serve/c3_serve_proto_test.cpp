@@ -327,6 +327,74 @@ static void t_exit_and_eof() {
     check(outr.size() == 5 && outr[2] == "T 70" && outr[3] == "T 71", "the CRLF request still ran");
 }
 
+// The per-GEN done hook: once per GEN that reaches a DONE, carrying the DONE's made, prompt tokens and decode
+// window; the paths that end before a DONE (a parse error, a failed step) fire nothing, and the default (empty)
+// hook stays a no-op.
+static void t_gen_done_hook() {
+    std::printf("c3_serve_proto_test: the per-GEN done hook\n");
+    struct Fired {
+        int count = 0;
+        int made = -1;
+        size_t pt = 0;
+        double ms = -1.0;
+    };
+
+    C3SessionOptions opts = test_opts();
+    StepRecord rec;
+    Fired fired;
+    opts.on_gen_done = [&fired](int made, size_t pt, double ms) {
+        ++fired.count;
+        fired.made = made;
+        fired.pt = pt;
+        fired.ms = ms;
+    };
+    int rc = -1;
+    const auto out = feed("GEN 3 5,6,7\nQUIT\n", opts, scripted_step({1000, 1001, 1002, 1003}, &rec), &rc);
+    check(rc == 0, "the session ends cleanly");
+    check(fired.count == 1 && fired.made == 3 && fired.pt == 3,
+          "one fire per completed GEN, the DONE's made and prompt tokens");
+    check(fired.ms >= 0.0, "the fire carries the decode window");
+
+    Fired two;
+    C3SessionOptions o2 = test_opts();
+    o2.on_gen_done = [&two](int made, size_t, double) {
+        ++two.count;
+        two.made = made;
+    };
+    const auto out2 = feed("GEN 2 9,9\nGEN 2 9,9\nQUIT\n", o2, scripted_step({1, 2, 3, 4, 5}, nullptr), &rc);
+    check(two.count == 2 && two.made == 2 && count_lines(out2, "DONE ") == 2,
+          "two GENs, two fires (the last one's numbers stand)");
+
+    Fired prefill;
+    C3SessionOptions o3 = test_opts();
+    o3.on_gen_done = [&prefill](int made, size_t, double) {
+        ++prefill.count;
+        prefill.made = made;
+    };
+    const auto out3 = feed("GEN 0 5,6,7\nQUIT\n", o3, scripted_step({77}, nullptr), &rc);
+    check(prefill.count == 1 && prefill.made == 0 && count_lines(out3, "T ") == 0,
+          "a prefill-only GEN fires once, made 0");
+
+    Fired none;
+    C3SessionOptions o4 = test_opts();
+    o4.on_gen_done = [&none](int, size_t, double) { ++none.count; };
+    const auto out4 = feed("GEN x 1,2\nQUIT\n", o4, scripted_step({1}, nullptr), &rc);
+    check(find_line(out4, "ERR invalid_max_new") != nullptr && none.count == 0, "a parse error fires no hook");
+
+    Fired none2;
+    C3SessionOptions o5 = test_opts();
+    o5.on_gen_done = [&none2](int, size_t, double) { ++none2.count; };
+    const auto out5 = feed("GEN 2 5,6\nQUIT\n", o5,
+                           [](const C3GenRequest&, const std::vector<int>&, int&, std::string& err) {
+                               err = "boom";
+                               return false;
+                           },
+                           &rc);
+    check(find_line(out5, "ERR boom") != nullptr && none2.count == 0, "a failed step fires no hook");
+
+    check(!test_opts().on_gen_done, "the default options carry no hook");
+}
+
 int main() {
     std::printf("c3_serve_proto_test\n");
     t_banner();
@@ -339,6 +407,7 @@ int main() {
     t_stop();
     t_prefill_only();
     t_unknown_key();
+    t_gen_done_hook();
     t_exit_and_eof();
     std::printf("c3_serve_proto_test: %s (%d failure(s))\n", g_failures ? "FAIL" : "all checks passed", g_failures);
     return g_failures ? 1 : 0;

@@ -539,6 +539,7 @@ void C3GpuEngine::destroy() {
     kv_pos_.clear();
     weights_ = C3GpuTrunkDeviceWeights{};
     lru_.reset(0, 0);
+    perf_ = C3GpuPerfStats{};
     inited_ = false;
 }
 
@@ -558,7 +559,12 @@ cudaError_t C3GpuEngine::preload_expert_vram(int gid, cudaStream_t stream) {
     if (resident_slots_ == 0) return cudaErrorInvalidValue;  // no pool to land in
     const C3GpuExpertLru::Acquired acq = lru_.acquire(gid);
     if (acq.slot < 0) return cudaErrorInvalidValue;  // every slot pinned
-    if (acq.hit) return cudaSuccess;
+    if (acq.hit) {
+        ++perf_.expert_hits;
+        return cudaSuccess;
+    }
+    ++perf_.expert_misses;
+    perf_.h2d_bytes += expert_bytes_;
     C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_expert_pool_ + (size_t)acq.slot * expert_bytes_,
                                       h_expert_store_ + (size_t)gid * expert_bytes_, expert_bytes_,
                                       cudaMemcpyHostToDevice, stream));
@@ -688,10 +694,15 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
                 const C3GpuExpertLru::Acquired acq = lru_.acquire(gid);
                 if (acq.slot < 0) return cudaErrorInvalidValue;  // every slot pinned: a caller bug
                 uint8_t* slot_base = d_expert_pool_ + (size_t)acq.slot * expert_bytes_;
-                if (!acq.hit)
+                if (acq.hit) {
+                    ++perf_.expert_hits;
+                } else {
+                    ++perf_.expert_misses;
+                    perf_.h2d_bytes += expert_bytes_;
                     C3_GPU_CUDA_CHECK(cudaMemcpyAsync(slot_base,
                                                       h_expert_store_ + (size_t)gid * expert_bytes_,
                                                       expert_bytes_, cudaMemcpyHostToDevice, stream));
+                }
                 const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(slot_base);
                 const __nv_bfloat16* down = reinterpret_cast<const __nv_bfloat16*>(
                     slot_base + (size_t)E::kMoeIntermediate * (size_t)d_model * 2u);

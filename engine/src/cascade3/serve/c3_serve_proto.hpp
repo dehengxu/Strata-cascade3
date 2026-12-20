@@ -103,6 +103,12 @@ struct C3SessionOptions {
     int max_ctx = 131072;
     std::vector<int> eos_token_ids{2, 11};  // Cascade-3's two end-of-turn ids (c3_config.hpp's eos_token_ids)
     std::vector<std::string> extra_info;    // INFO fields beyond the four fixed ones ("blocks=52", "vocab=N", ...)
+
+    // Optional: the host's per-GEN hook.  It fires once per GEN that reaches a DONE, right after the DONE line's
+    // numbers are known - the tokens made, the prompt tokens, the decode phase's wall time in ms.  A GEN that ends
+    // before a DONE (a parse error, an idle stop, a failed step) fires nothing.  Empty by default (no call), which
+    // keeps the CPU path's output byte-identical; the CUDA serve uses it for the [c3] perf line on stderr.
+    std::function<void(int made, size_t prompt_tokens, double decode_ms)> on_gen_done;
 };
 
 // ---- the strict number readers (nc_main.cpp has the same: a value is the whole token or it is no value) ----
@@ -300,10 +306,12 @@ class C3ServeSession {
         const double prompt_ms = elapsed_ms(t0);
         if (stop_.load(std::memory_order_acquire)) {
             emit_done(0, pt, C3Finish::Stopped, prompt_ms, 0.0);
+            fire_gen_done(0, pt, 0.0);
             return;
         }
         if (req.max_new <= 0) {  // prefill only: the prompt is read, no token is made
             emit_done(0, pt, C3Finish::Length, prompt_ms, 0.0);
+            fire_gen_done(0, pt, 0.0);
             return;
         }
 
@@ -342,7 +350,9 @@ class C3ServeSession {
                 }
             }
         }
-        emit_done(made, pt, finish, prompt_ms, elapsed_ms(t1));
+        const double decode_ms = elapsed_ms(t1);
+        emit_done(made, pt, finish, prompt_ms, decode_ms);
+        fire_gen_done(made, pt, decode_ms);
     }
 
     void emit_token(int id) { say("T " + std::to_string(id)); }
@@ -352,6 +362,11 @@ class C3ServeSession {
         std::snprintf(buf, sizeof buf, "DONE %d %zu %.2f %.2f %s", made, prompt_tokens, prompt_ms, decode_ms,
                       c3_finish_name(finish));
         say(buf);
+    }
+
+    // The host's per-GEN hook, once per GEN that reached a DONE (C3SessionOptions.on_gen_done's contract).
+    void fire_gen_done(int made, size_t prompt_tokens, double decode_ms) {
+        if (opts_.on_gen_done) opts_.on_gen_done(made, prompt_tokens, decode_ms);
     }
 
     void say(const std::string& s) {
