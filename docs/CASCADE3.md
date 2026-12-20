@@ -35,10 +35,11 @@ NVIDIA (United States) made it. Its card says it is post-trained from
 without waiting for upstream Strata, as it did for Qwen3.6
 ([WOLF.md](WOLF.md#weights-only-from-sources-the-owner-has-vetted)).
 
-- **Who quantizes it is open.** The fork has never quantized or trained a model; it serves weights from third
-  parties. Either a quant from a source the owner has vetted, or the fork quantizes NVIDIA's BF16 files itself.
-  The owner has not signed up for the second. First find out whether the `rtx` box can do it and how long it
-  would take.
+- **Who quantizes it is open, and non-blocking.** The fork has never quantized or trained a model; it serves
+  weights from third parties. Either a quant from a source the owner has vetted, or the fork quantizes NVIDIA's
+  BF16 files itself. The owner has not signed up for the second. First find out whether the node can do it and how
+  long it would take. Only the 16 GB shipping pack (step 8) waits on this decision; the reference run and the
+  BF16 bring-up (steps 1-6) go ahead meanwhile on NVIDIA's own files.
 - A quant from a publisher the owner has not vetted is out, however convenient. Several community GGUFs exist;
   none is vetted today.
 - Never the abliterated or "Heretic" variants.
@@ -104,9 +105,11 @@ Not in the brief, and they matter for the design:
 - **The tokenizer is Mistral's Tekken** (`nc_tekken.hpp`). Cascade has its own tokenizer.
 - **NemoChonk carries MTP and a DSA indexer**, which Cascade has none of.
 
-So the plan leans toward **a sibling engine that borrows NemoChonk's pieces** (the expert pool and its plan, the
-squared-ReLU and routing kernels, the server glue) rather than a Cascade mode inside NemoChonk. That decision is
-step 3, after the reference exists.
+So the plan is **a sibling engine that borrows NemoChonk's pieces** — decided 2026-12-20, in review — not a
+Cascade mode inside NemoChonk: the evidence above says a mode would bend NemoChonk out of shape (three residual
+streams against one, `ME` block merging against per-letter blocks, the Tekken tokenizer, the `nemochonk`-only
+loader, the MTP and DSA baggage Cascade lacks). The sibling borrows the pieces that fit: the expert pool and its
+plan, the squared-ReLU and routing kernels, and the server glue.
 
 ## The plan, in order
 
@@ -119,12 +122,16 @@ step 3, after the reference exists.
    - Whose file it is follows the rule above: a vetted source, or our own quant if the owner chooses that. For
      correctness work before then, the engine can load NVIDIA's BF16 files directly, or a plain conversion of them
      with no quantization.
-3. **The engine.** A sibling of NemoChonk, or a Nemotron-H mode in it if that does not bend it out of shape. It
-   needs: a Mamba-2 block beside GDP; GQA with 2 KV heads and no indexer; plain up/down experts; unclamped squared
-   ReLU; the routing above; one residual stream. Read the layout from the pattern string.
+3. **The engine.** A sibling of NemoChonk — decided, see above: its own tree and binary, borrowing NemoChonk's
+   expert pool and its plan, the squared-ReLU and routing kernels, and the server glue. It needs: a Mamba-2 block
+   beside GDP; GQA with 2 KV heads and no indexer; plain up/down experts; unclamped squared ReLU; the routing
+   above; one residual stream. Read the layout from the pattern string.
 4. **The Mamba-2 layer.** Decode first (the one-token state update and the conv state shift). Then prefill: a
-   chunked scan with chunk 128; a plain sequential scan is fine as a first version if it is correct. Each step
-   matches the reference hidden states to BF16 tolerance before the next.
+   plain sequential scan first, matched against the reference before anything faster; the chunk-128 SSD scan and
+   the fused kernels come after it, as measured optimizations. Each step matches the reference hidden states to
+   BF16 tolerance before the next. States are per slot: a conv state and an SSM state per Mamba layer per
+   sequence (about 49 MiB per sequence in FP32), indexed by slot from the first version so parallel slots work,
+   and counted in the context-fit math the way the KV is.
 5. **Memory plan for 16 GB.** Trunk, the KV of the 6 attention layers, the Mamba states and as many experts as fit
    on the card; the rest in pinned RAM. Log the plan as `[ncx] PLAN` does, with the number of resident experts.
    Plan KV for the full 131072 tokens up front.
@@ -140,8 +147,11 @@ Not in scope: a drafter, vision (Cascade 3 has none), multi-GPU, any change to t
 
 ## Where the work runs
 
-The reference run loads a 30 B model in BF16 (about 60 GB) and engine work needs CUDA. Both run on the `rtx` box,
-not the MacBook. Work on the Mac stays light: reading, writing, small CPU checks.
+One GPU node does the heavy work and the serving; this page calls it the `rtx` box and (from SSH) `chudmax` — the
+same machine: Intel i5-10400, 76 GB RAM, RTX 5060 Ti 16 GB. The reference run loads a 30 B model in BF16 (about
+60 GB) and engine work needs CUDA, so both run there, not on the MacBook. Work on the Mac stays light: reading,
+writing, small CPU checks. The owner's Hermes agent runs on whatever model the node serves; it migrates to the
+next model when a new one is loaded.
 
 ## Quantizing it ourselves: an estimate
 
@@ -196,13 +206,15 @@ tok/s on the same card, the Wolf train has an everyday model.
 | Step | State |
 | --- | --- |
 | Branch, plan, owner's ruling recorded | done, 2026-12-20 |
-| Who quantizes it | open: a vetted source, or the fork after a hardware and time estimate |
+| Engine shape | decided: a sibling engine borrowing NemoChonk's pieces (2026-12-20, review) |
+| Who quantizes it | open, non-blocking: a vetted source, or the fork — only the 16 GB shipping pack waits on it |
 | 1. Reference outputs | not started |
 | 2-8 | not started |
 
 ## For the agent who picks this up
 
-The engine work is handed to another agent. What it needs to know that is not in the code:
+The plan on this page is final (decided 2026-12-20 in review); the engine work runs as separate child tickets off
+it. What a ticket needs to know that is not in the code:
 
 - **Where work goes.** This is the kingdonb/Strata fork. Push to kingdonb/Strata and open pull requests there,
   against `main`. Never open an issue or a pull request against upstream (Niko1221/Strata). A pull request title
@@ -212,12 +224,13 @@ The engine work is handed to another agent. What it needs to know that is not in
 - **No ggml or llama.cpp code in the engine.** `tools/check_no_ggml.py` fails a release on copied or adapted ggml
   code and on a llama.cpp tree in the repository. Write the kernels; llama.cpp may be used outside the repository as
   a reference to compare outputs against.
-- **Where heavy work runs.** The reference run, engine builds and model runs go on chudmax, not on the owner's
-  MacBook. On chudmax the owner serves a model from their own tmux. Do not stop it; ask for the card when GPU work
-  needs it, and leave nothing of yours running.
+- **Where heavy work runs.** The reference run, engine builds and model runs go on the GPU node (chudmax; the
+  same machine this page elsewhere calls the rtx box), not on the owner's MacBook. On the node the owner serves a
+  model from their own tmux and the Hermes agent runs on it. Do not stop it — ask before taking the card or
+  touching the served model — and leave nothing of yours running.
 - **Tests.** Some of upstream's Python tests start a real setup on a machine that has models (they rewrite configs
   and download tens of GB). Run suites in a scratch worktree with the network blocked. `python tools/check` is the
-  whole check before a merge.
+  whole check before a code merge (`--only STEP` runs one step); a docs-only change runs the docs checks.
 - **Claims.** Give each measured number with what it was measured on. Mark a finding from reading code as static
   analysis. Keep the status table above up to date.
 - Start with step 1, the reference. Nothing else can be checked without it.
