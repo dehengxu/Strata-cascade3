@@ -608,7 +608,7 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
         const BlockKind kind = cfg_.block_kinds[(size_t)bi];
         const float* norm_w =
             weights_.block_norms + (size_t)bi * (size_t)d_model;
-        C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm(d_x_, norm_w, d_x_norm_, d_model, E::kRmsEps, stream));
+        C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm(d_x_, norm_w, d_x_norm_, d_model, M::kRmsEps, stream));
         switch (kind) {
         case BlockKind::MAMBA2: {
             const C3GpuMambaDeviceBlock& mb = weights_.mamba[m_i++];
@@ -723,7 +723,7 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
 
     // The final norm_f, then the lm_head GEMV and the greedy argmax; the token comes back.
     C3_GPU_CUDA_CHECK(
-        c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model, E::kRmsEps, stream));
+        c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model, M::kRmsEps, stream));
     C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
     C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
         blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream)));
