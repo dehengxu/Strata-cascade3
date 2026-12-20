@@ -143,6 +143,42 @@ Not in scope: a drafter, vision (Cascade 3 has none), multi-GPU, any change to t
 The reference run loads a 30 B model in BF16 (about 60 GB) and engine work needs CUDA. Both run on the `rtx` box,
 not the MacBook. Work on the Mac stays light: reading, writing, small CPU checks.
 
+## Quantizing it ourselves: an estimate
+
+Not agreed: the owner has not signed up for this. It is here so the choice can be made with numbers. All of it is
+*estimate*, arithmetic from the config and the machine's parts, nothing run.
+
+**The machine** (read over SSH on 2026-12-20): `chudmax`, Intel i5-10400 (6 cores, 12 threads, AVX2, no AVX-512),
+76 GB RAM with about 53 GB available while a model serves, 299 GB free on its NVMe disk, RTX 5060 Ti 16 GB with
+15.5 GB in use by the served model.
+
+**The model.** About 31.6 B parameters: routed experts 29.4 B, shared experts 0.46 B, Mamba 0.9 B, attention
+0.14 B, embedding and head 0.70 B. About 63 GB in BF16.
+
+**The likely route** is a `nemotron_h_moe` GGUF made with llama.cpp's converter and quantizer, run as a separate
+tool on chudmax. Its tree never goes into this repository (`tools/check_no_ggml.py` fails on one), and the engine
+does not link it. Strata's own `.strata` pipeline (`tools/squant/`) is built for Hy4-Flash on four large GPUs and
+does not fit here. Check that the llama.cpp version used knows `nemotron_h_moe`.
+
+| Step | Time on chudmax | Notes |
+| --- | --- | --- |
+| Download NVIDIA's BF16 files, 63 GB | 10-30 min | at 1 Gbit/s to 300 Mbit/s; the link was not measured |
+| Build llama.cpp's CPU tools | 5-10 min | |
+| Convert to a BF16 GGUF | 10-20 min | about 126 GB read and written on NVMe |
+| Importance matrix over ~150K calibration tokens, on the CPU | 40-90 min | 3 B active parameters per token at an assumed 30-60 tok/s. With the card freed and a Q8_0 copy partly on it, about 20 min plus 10 min to make the Q8_0 |
+| Quantize: Q4_K_M, no importance matrix | 10-20 min | about 19 GB: does not fit on the card whole |
+| Quantize: IQ4_XS or IQ3_S with the importance matrix | 20-60 min | about 13-17 GB: most or all experts on the card |
+| Perplexity check against BF16 on a short text | 30-60 min | on the CPU |
+
+- **Quick route** (Q4_K_M, no importance matrix): about 1 hour, most of it download and disk.
+- **Fitting route** (importance matrix plus an IQ quant sized for 16 GB): about 2.5-4 hours, all on the CPU, with
+  the served model left running. A person needs to be there for a few minutes of it.
+- **Disk:** 63 + 63 GB, plus 15-19 GB per quant, plus 33 GB if a Q8_0 is made: 145-180 GB of the 299 GB free.
+  Delete the BF16 GGUF when done.
+- **RAM:** the converter and the quantizer work a tensor at a time; 53 GB is enough.
+- A GPTQ-style quant, the line of ISTA-DASLab's research, would need the card free for some hours and code we do
+  not have. It is not costed here.
+
 ## What to measure on the `rtx` box
 
 In the terms of T-0056's table:
@@ -163,3 +199,26 @@ tok/s on the same card, the Wolf train has an everyday model.
 | Who quantizes it | open: a vetted source, or the fork after a hardware and time estimate |
 | 1. Reference outputs | not started |
 | 2-8 | not started |
+
+## For the agent who picks this up
+
+The engine work is handed to another agent. What it needs to know that is not in the code:
+
+- **Where work goes.** This is the kingdonb/Strata fork. Push to kingdonb/Strata and open pull requests there,
+  against `main`. Never open an issue or a pull request against upstream (Niko1221/Strata). A pull request title
+  starts with its area, for example `[Engine] Nemotron-H: Mamba-2 decode`.
+- **Weights.** Only NVIDIA's own files (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`). No community GGUF or other quant,
+  however handy, until the owner vets its publisher (see above).
+- **No ggml or llama.cpp code in the engine.** `tools/check_no_ggml.py` fails a release on copied or adapted ggml
+  code and on a llama.cpp tree in the repository. Write the kernels; llama.cpp may be used outside the repository as
+  a reference to compare outputs against.
+- **Where heavy work runs.** The reference run, engine builds and model runs go on chudmax, not on the owner's
+  MacBook. On chudmax the owner serves a model from their own tmux. Do not stop it; ask for the card when GPU work
+  needs it, and leave nothing of yours running.
+- **Tests.** Some of upstream's Python tests start a real setup on a machine that has models (they rewrite configs
+  and download tens of GB). Run suites in a scratch worktree with the network blocked. `python tools/check` is the
+  whole check before a merge.
+- **Claims.** Give each measured number with what it was measured on. Mark a finding from reading code as static
+  analysis. Keep the status table above up to date.
+- Start with step 1, the reference. Nothing else can be checked without it.
+
