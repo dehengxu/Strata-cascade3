@@ -19,6 +19,7 @@ enum class ModelFamily {
     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
+    NemotronHMoe, ///< NVIDIA Nemotron-H / Nemotron-Labs Cascade-3-30B-A3B (nemotron_h_moe, dense nemotron_h): per-letter M/E/* pre-norm blocks, Mamba-2 + NoPE GQA + shared-expert MoE, one residual stream; its own engine tree, src/cascade3
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -28,6 +29,8 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
     if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
+    // Nemotron-H and Nemotron-Labs Cascade-3-30B-A3B: the per-letter hybrid_override_pattern (23 M / 23 E / 6 *), src/cascade3
+    if (arch == "nemotron_h_moe" || arch == "nemotron_h") return ModelFamily::NemotronHMoe;
     return ModelFamily::Unknown;
 }
 
@@ -44,6 +47,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "inkling2_loop";
     case ModelFamily::Ling32Air:
         return "bailing_moe_v3";
+    case ModelFamily::NemotronHMoe:
+        return "nemotron_h_moe";
     default:
         return "";
     }
@@ -62,6 +67,8 @@ inline const char* model_family_title(ModelFamily f) {
         return "Thinking Machines Inkling 2 Mini";
     case ModelFamily::Ling32Air:
         return "Ling-3.2-Air";
+    case ModelFamily::NemotronHMoe:
+        return "Nemotron-H / Cascade-3-30B-A3B";
     default:
         return "an unknown model";
     }
@@ -77,6 +84,10 @@ inline std::string model_family_not_supported(ModelFamily f) {
     if (f == ModelFamily::Hy4Flash)
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
                "') needs a build made with -DSTRATA_BUILD_HY4_FLASH=ON; this build does not run it yet. "
+               "`strata --families` lists what this build runs";
+    if (f == ModelFamily::NemotronHMoe)
+        return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
+               "') needs the Cascade-3 engine (engine/src/cascade3), which is not part of this build yet. "
                "`strata --families` lists what this build runs";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
