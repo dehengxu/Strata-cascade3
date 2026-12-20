@@ -187,8 +187,12 @@ void run_piecewise() {
     check_near(c3_silu(-1.0f), -0.26894143f, 1e-6f, "silu(-1)");
 
     // dt = softplus(dt_raw + dt_bias) = softplus(0) = log 2, A = -exp(0) = -1 ->
-    // decay = exp(-log 2) = 0.5
-    check_near(c3_dt_decay(-0.37f, 0.37f, 0.0f), 0.5f, 1e-6f, "decay with dt=softplus(0), A=-1");
+    // decay = exp(-log 2) = 0.5; dt comes back alongside (the SSM step needs it for B*x)
+    {
+        const C3DtDecay dd = c3_dt_decay(-0.37f, 0.37f, 0.0f);
+        check_near(dd.dt, std::log(2.0f), 1e-6f, "dt alongside decay is softplus(0) = log 2");
+        check_near(dd.decay, 0.5f, 1e-6f, "decay with dt=softplus(0), A=-1");
+    }
 
     // conv window: taps [0, 0, 1, 1], no bias; the newest input rides tap 3
     {
@@ -205,20 +209,31 @@ void run_piecewise() {
         check(state[0] == 0.5f && state[1] == -0.25f && state[2] == 2.0f, "conv state after step 3");
     }
 
-    // SSM row: B = C = 1, x = 1; h = decay * h + 1, y = sum(h) + D * x. All partial sums are
-    // exactly representable, so the compares are exact.
+    // SSM row: B = C = 1, x = 1, dt = 2; h = decay * h + dt * B * x, y = sum(h) + D * x. All
+    // partial sums are exactly representable, so the compares are exact. The dt factor on the
+    // injected term matters: a step that drops it (h = decay * h + B * x) fails both steps.
     {
         std::vector<float> b(128, 1.0f), c(128, 1.0f), h(128, 0.0f);
-        float y1 = c3_ssm_row_step(0.5f, b.data(), c.data(), 1.0f, 3.0f, h.data(), 128);
-        check(y1 == 131.0f, "ssm row step 1: y == 128 + D*x (fresh state)");
-        bool h_all_one = true;
-        for (float v : h) h_all_one = h_all_one && v == 1.0f;
-        check(h_all_one, "ssm row state after step 1 is all ones");
-        float y2 = c3_ssm_row_step(0.5f, b.data(), c.data(), 1.0f, 3.0f, h.data(), 128);
-        check(y2 == 195.0f, "ssm row step 2: y == 128*1.5 + 3 (decay applied)");
-        bool h_all_halves = true;
-        for (float v : h) h_all_halves = h_all_halves && v == 1.5f;
-        check(h_all_halves, "ssm row state after step 2 is all 1.5");
+        float y1 = c3_ssm_row_step(2.0f, 0.5f, b.data(), c.data(), 1.0f, 3.0f, h.data(), 128);
+        check(y1 == 259.0f, "ssm row step 1: y == 128*(dt*B*x) + D*x (fresh state)");
+        bool h_all_two = true;
+        for (float v : h) h_all_two = h_all_two && v == 2.0f;
+        check(h_all_two, "ssm row state after step 1 is all dt*B*x = 2");
+        float y2 = c3_ssm_row_step(2.0f, 0.5f, b.data(), c.data(), 1.0f, 3.0f, h.data(), 128);
+        check(y2 == 387.0f, "ssm row step 2: y == 128*(0.5*2+2) + 3 (decay applied)");
+        bool h_all_three = true;
+        for (float v : h) h_all_three = h_all_three && v == 3.0f;
+        check(h_all_three, "ssm row state after step 2 is all 3");
+    }
+
+    // The same row with distinct factors, so a misplaced dt cannot cancel: B = 2, x = 3,
+    // dt = 0.5 -> the injected term is dt * B * x = 3 (not B*x = 6, not dt*x = 1.5).
+    {
+        std::vector<float> b(128, 2.0f), c(128, 1.0f), h(128, 0.0f);
+        float y1 = c3_ssm_row_step(0.5f, 0.5f, b.data(), c.data(), 3.0f, 1.0f, h.data(), 128);
+        check(y1 == 384.0f + 3.0f, "ssm row with B=2, x=3, dt=0.5: y == 128*(dt*B*x) + D*x");
+        float y2 = c3_ssm_row_step(0.5f, 0.5f, b.data(), c.data(), 3.0f, 1.0f, h.data(), 128);
+        check(y2 == 576.0f + 3.0f, "ssm row step 2 with B=2, x=3: y == 128*4.5 + 3");
     }
 
     // gated RMSNorm: n=4, two groups of 2. With a shared z (so a shared silu factor s), the
