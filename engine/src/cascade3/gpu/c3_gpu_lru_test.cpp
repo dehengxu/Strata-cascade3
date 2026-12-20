@@ -275,8 +275,27 @@ void test_guards_and_helpers() {
     check_eq((long long)c3_gpu_pinned_expert_store_bytes(23 * 128, 2688, 1856), 2944ll * 19955712ll,
              "the full pinned store is 2944 experts of that size");
 
+    // the Q4G32 counts (the .c3q pack's storage: the packed up rows, then the packed down
+    // rows) and the dtype-parameterized helpers over them
+    check_eq((long long)c3_gpu_routed_expert_bytes_q4g32(2688, 1856), 5612544ll,
+             "one Q4G32 routed expert is 5,612,544 bytes (1856 x 1512 + 2688 x 1044)");
+    check_eq((long long)c3_gpu_routed_expert_bytes_q4g32(2688, 1856) * 32,
+             (long long)c3_gpu_routed_expert_bytes(2688, 1856) * 9,
+             "Q4G32 is 9/32 of the BF16 slot (4.5 bpw against 16)");
+    check_eq((long long)c3_gpu_routed_expert_bytes_of(C3GpuExpertDtype::Q4G32, 2688, 1856), 5612544ll,
+             "the dtype-parameterized helper returns the Q4G32 size");
+    check_eq((long long)c3_gpu_routed_expert_bytes_of(C3GpuExpertDtype::BF16, 2688, 1856), 19955712ll,
+             "the dtype-parameterized helper returns the BF16 size");
+    check_eq((long long)c3_gpu_routed_expert_bytes_q4g32(33, 1856), 0,
+             "a width the group format does not apply to sizes to 0");
+    check_eq((long long)c3_gpu_pinned_expert_store_bytes(23 * 128, 2688, 1856, C3GpuExpertDtype::Q4G32),
+             2944ll * 5612544ll,
+             "the full pinned store is 2944 Q4G32 experts (about 15.4 GiB)");
+
     // the real config's block order
     const C3GpuConfig cfg = C3GpuConfig::cascade3_default();
+    check(cfg.expert_dtype == C3GpuExpertDtype::BF16,
+          "the default config's routed experts are BF16 (the checkpoint path)");
     check_eq(cfg.n_slots, 1, "the default config: one slot");
     check_eq(cfg.kv_capacity, 131072, "the default config: full context");
     check_eq((long long)cfg.block_kinds.size(), 52, "the default config: 52 blocks");
