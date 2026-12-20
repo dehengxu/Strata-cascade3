@@ -11,6 +11,7 @@ runner when GitHub's are busy.
 | Workflow | Mac job | In this fork |
 |---|---|---|
 | Fork release build (`fork-release-build.yml`) | Control / macos-arm64 | **Runs.** Each release needs it. `mac_runner` picks GitHub's `macos-15` (the default) or the owner's Mac (`self`). |
+| Fork Wolf release (`fork-wolf-release.yml`) | Control / macos-arm64 | **Runs on a tag push** `vX-wolf.N`, on GitHub's `macos-15`: the release needs it. A rehearsal (a `wolf-release/...` branch or a run by hand) builds for Linux only, unless the run by hand sets `mac`. It has no `mac_runner` choice yet. |
 | Checks (`check.yml`) | macOS / Python terminal/tools/, macOS / host | Off. Upstream marks this job as reporting, not blocking. |
 | Backend compile checks (`backends.yml`) | Metal strata | Off. |
 | Metal build (`metal-build.yml`) | metal-link | Off. |
@@ -26,7 +27,9 @@ variable `FORK_MAC_CI` to `on` for a while (Settings, Secrets and variables, Act
 On a sync with upstream, keep this line in each of the three jobs.
 
 The release build no longer runs on a tag push either. The release is built before it is signed and tagged, so the
-build a tag started was a second one that nothing used.
+build a tag started was a second one that nothing used. The Wolf train is the other way round: its tag is what starts
+the one build ([WOLF.md](WOLF.md)). When GitHub's Mac runners are busy a Wolf release waits or fails; nothing is
+published until every package is built, so run it again.
 
 ## The owner's Mac as a runner
 
