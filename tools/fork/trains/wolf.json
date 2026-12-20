@@ -1,0 +1,83 @@
+{
+ "note": "The Wolf release train of the kingdonb/Strata fork (docs/WOLF.md). Read by tools/fork/fork_release.py. A Wolf release is built, signed and published by .github/workflows/fork-wolf-release.yml when a tag v<upstream version>-wolf.<N> is pushed. What a Wolf Terminal may offer and fetch is in wolf.policy.json beside this file; this file says how the release is built and what its feed may name.",
+ "train": "wolf",
+ "title": "Wolf",
+ "tag_suffix": "wolf",
+ "sequence_offset": 500,
+ "channel": "wolf",
+ "release": {
+  "repository": "kingdonb/Strata",
+  "rolling_tag": "wolf"
+ },
+ "public_key": "tools/packaging/fork/wolf-feed-key.pub.json",
+ "policy": "tools/fork/trains/wolf.policy.json",
+ "control_note": "The systems a Control package is built for: os is the GitHub runner, target is package_terminal.py --target, platform is the feed's name. rehearsal says whether a rehearsal builds the row: always, or on-request (only when the run asks for it). A release builds every row. The Mac row is on-request because the fork uses GitHub's Mac runners sparingly (docs/MAC_RUNNER.md).",
+ "control": [
+  {"os": "ubuntu-24.04", "target": "linux-x86_64", "platform": "linux-x86_64", "rehearsal": "always"},
+  {"os": "macos-15", "target": "darwin-arm64", "platform": "macos-arm64", "rehearsal": "on-request"}
+ ],
+ "feed": {
+  "shapes": ["inkling2", "nemochonk"],
+  "main_engine": false,
+  "drafters": false,
+  "mac_engines": true,
+  "refuse_in_names_note": "The audit refuses a feed in which a package's address or name holds one of these words (compared in lower case). They are the programs and families the train leaves out. A carried engine's notes are not searched: an allowed engine may describe its own drafter there.",
+  "refuse_in_names": ["strata-engine", "strata-hy4", "strata-ling32", "strata-q4-lite", "hy4", "ling32", "q4-lite", "q4_lite", "qwen", "dflash", "deepseek", "dsv41"]
+ },
+ "package": {
+  "remove_note": "Files of terminal/data that a Wolf Control leaves out. Each was checked by reading its readers on upstream v0.2.35 (grep over terminal/ and tools/packaging; nothing was run). experimental-speed-projection: a control vector made from Qwen3.8-Flash-Next activations, under the Qwen licence; read only by setup.py for the families qwen and coder (ESP_VECTOR). expert-profile*.bin: expert rankings of the Qwen3.8-Flash-Next packs; read by setup_config.py, launch/adopt.py and setup.py mac_control_setup, all for models of the main strata engine. draft_vocab*.bin: token subsets for the Qwen3.8 draft layers (MTP, DFlash2); setup.py refresh_draft_vocab and drafting.provide_vocab return quietly when the file is missing. qwen4_strp_ranks.bin: the Qwen4 expert ranking; qwen4_family.load_calibrated_profile returns None without it. No Inkling-2-Mini or NemoChonk path opens any of them, package_terminal.py copies terminal/data whole and names none of them, and smoke_terminal.py checks no file list. KEPT on purpose: ling32-ranks.json (ling32_fit.rank_table raises when it is missing, and it is a table of byte counts), dflash2-tuned/ (licence texts), gguf_fingerprints.json (package_terminal.py PAYLOAD stops without it), quant_quality/, settings-register.json, nemochonk-chat_template.jinja and the *-sources.json files (switched below, not removed: their readers expect the file).",
+  "remove": [
+   "terminal/data/experimental-speed-projection",
+   "terminal/data/expert-profile.bin",
+   "terminal/data/expert-profile-coder.bin",
+   "terminal/data/expert-profile-sycl.bin",
+   "terminal/data/draft_vocab.bin",
+   "terminal/data/draft_vocab_arabic.bin",
+   "terminal/data/draft_vocab_cyrillic.bin",
+   "terminal/data/draft_vocab_en.bin",
+   "terminal/data/draft_vocab_fr.bin",
+   "terminal/data/draft_vocab_latin.bin",
+   "terminal/data/qwen4_strp_ranks.bin"
+  ],
+  "keep_note": "Every file of terminal/data needs a ruling here: it is listed in keep, in remove or in sources. package_terminal.py copies the folder whole, so a file with no ruling would ship unread. The bake stops on a file that is in none of the three lists (a new file of upstream's), and the audit refuses an archive that carries one. To rule on a new file, read what it was made from and who reads it. A file made from a model the train leaves out goes to remove. The rest goes here. A folder is not a ruling: every file is named.",
+  "keep": [
+   "terminal/data/dflash2-tuned/LICENSE",
+   "terminal/data/dflash2-tuned/NOTICE.md",
+   "terminal/data/gguf_fingerprints.json",
+   "terminal/data/inkling-sources.json",
+   "terminal/data/ling32-ranks.json",
+   "terminal/data/nemochonk-chat_template.jinja",
+   "terminal/data/quant_quality/v1/agent.txt",
+   "terminal/data/quant_quality/v1/code.txt",
+   "terminal/data/quant_quality/v1/docs.txt",
+   "terminal/data/quant_quality/v1/english.txt",
+   "terminal/data/quant_quality/v1/multilingual.txt",
+   "terminal/data/quant_quality/v1/set.ids.json",
+   "terminal/data/settings-register.json"
+  ],
+  "sources_note": "set writes the given values over the file's own (released false and no sources: the family is not listed and has nowhere to download from). keep_hosts keeps the sources on those hosts and drops the rest (NemoChonk's two ModelScope mirrors). The file's note stays as upstream wrote it.",
+  "sources": {
+   "terminal/data/qwen4-sources.json": {"set": {"released": false, "sources": []}},
+   "terminal/data/ling32-sources.json": {"set": {"released": false, "sources": []}},
+   "terminal/data/hy4-sources.json": {"set": {"sources": []}},
+   "terminal/data/nemochonk-sources.json": {"keep_hosts": ["huggingface.co"]}
+  },
+  "replace_note": "Text in a file of the package that names a model the train leaves out: example commands, and sentences that say what an option does for such a model. Each row is [the exact text, the text to write in its place], both within one line. The text is looked for in the file as the bake has it by then (the release address is already the train's). It must be there exactly once, or the bake stops: upstream changed the line, and somebody reads it again. After these rewrites the bake reads every .md file of the package and stops when one still has `--family NAME` with a name that is not a family of the train. That check reads commands only. Nothing checks the other words of a file: a new sentence of upstream's that names a left-out model is found by reading the page, not by the bake. SQ-15 and SQ-10 are sizes of Inkling-2-Mini (terminal/strata_control/inkling_fit.py). The third row also drops `--tune quick`: launch says the tuning of Inkling-2-Mini is built in. The rows for --kv, --parallel and --drafting say what launch does for the train's two models, read from the code of upstream v0.2.35 (nothing was served): terminal/strata_cli/launch/settings.py inkling_kv_modes, inkling_kv_note and check_parallel; terminal/strata_cli/launch/runner.py apply_nemochonk_choices and drafting_plan_line; terminal/serve/inkling_kind.py wants_drafter; terminal/strata_control/nemochonk_fit.py PACK_ENGINE_FLAGS. Read them again when upstream changes one of those. The row for `strata models explain` names an Inkling-2-Mini size in the three spellings the command takes. The row of terminal/strata_cli/cli.py is the example in `strata install --help`.",
+  "replace": {
+   "docs/TERMINAL_LAUNCH.md": [
+    ["strata launch --plan --family qwen --model q2_0            # what would happen; nothing changes", "strata launch --plan --family inkling-2-mini --model sq-15  # what would happen; nothing changes"],
+    ["strata launch --family qwen --model q2_0 --yes --no-tui    # download, serve, print the address, return", "strata launch --family inkling-2-mini --model sq-15 --yes --no-tui  # download, serve, print the address, return"],
+    ["strata launch --family qwen --model iq3_xxs --context 128k --parallel 4 --vision off --tune quick \\", "strata launch --family inkling-2-mini --model sq-10 --context 128k --parallel 4 --vision off \\"],
+    ["strata launch --family qwen --model q2_0 --context 64k --restart --no-tui", "strata launch --family inkling-2-mini --model sq-15 --context 64k --restart --no-tui"],
+    ["The model family and size, for example `qwen`, `q2_0`. Any case.", "The model family and size, for example `inkling-2-mini`, `sq-15`. Any case."],
+    ["Conversation memory format. On Flash-Next, use `int8` (default), `q4_0`, `k8v4` or `fp16`. On Qwen3.6 and Ornith, the engine defaults to `fp32`. Use `int8` or `fp8` for `fp8`, `q4_0` for `fp4`, or `fp16`.", "Conversation memory format. Inkling-2-Mini takes `fp16` or `fp8`, and on an NVIDIA card also `k8v8` and `k8v4`. On an AMD or Intel card and on a Mac, `k8v8` and `k8v4` become `fp8`, and the start says so. Any other word is not a format of Inkling-2-Mini: the start says so and the engine keeps its own default. NemoChonk's Ultra and Compact builds are started without `--kv`: their engine sizes that memory itself."],
+    ["Requests answered at the same time, 1 to 64. Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere (a layer split over several cards can run more); Hy4-Flash answers one. Launch says in plain words when a family or a card cannot hold N (Inkling: when the slots do not fit the card at the chosen context, or leave less of the model in graphics memory). Default: fit to your card; one at a time with DFlash2 (the Auto drafter where the engine has it).", "Requests answered at the same time, 1 to 64. Inkling-2-Mini runs up to 64; NemoChonk answers one at a time, so a higher N is not used there. Launch says in plain words when a family or a card cannot hold N (Inkling: when the slots do not fit the card at the chosen context, or leave less of the model in graphics memory). Default for Inkling-2-Mini: fit to your card."],
+    ["Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why.", "Which drafter guesses ahead. Inkling-2-Mini has one drafter, DFlash 2, a file beside the model. `off` starts without it. `dflash2` starts with it when the file is there. With `auto` (the default) a measurement at the first start decides which. NemoChonk's drafter is DMTP5, and this option does not choose it: `--mtp on\\|off` does."],
+    ["(`IQ3_S`, `iq3_s` or `qwen/IQ3_S`)", "(`SQ-15`, `sq-15` or `inkling-2-mini/SQ-15`)"]
+   ],
+   "terminal/strata_cli/cli.py": [
+    ["options passed to setup.py, e.g. --family qwen --model Q2_0 --yes", "options passed to setup.py, e.g. --family inkling-2-mini --model SQ-15 --yes"]
+   ]
+  }
+ }
+}

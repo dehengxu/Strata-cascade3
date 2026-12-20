@@ -1,0 +1,56 @@
+{
+ "note": "What a Terminal of the Wolf train may offer, set up, fetch and start (docs/WOLF.md). tools/fork/fork_release.py bake --train wolf copies this file to terminal/strata_control/train_policy.json in the build's checkout; terminal/strata_control/train_policy.py reads it there. A Terminal with no such file has no policy. To add a family, add an entry here and its shape in wolf.json.",
+ "train": "wolf",
+ "title": "Wolf",
+ "families": [
+  {
+   "id": "inkling-2-mini",
+   "title": "Inkling-2-Mini",
+   "maker": "Thinking Machines",
+   "shape": "inkling2",
+   "arch": ["inkling2_loop"],
+   "programs": ["strata-inkling"],
+   "repos": [
+    "strata-engine/Inkling-2-Mini-Strata",
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini",
+    "strata-engine/Inkling-2-Mini-DFlash2",
+    "incoai/Inkling-2-Mini-DFlash2"
+   ],
+   "repos_note": "The last two hold the model's DFlash 2 drafter (dflash2.safetensors), included by the owner's ruling of 2026-12-19: incoai/Inkling-2-Mini-DFlash2 is the original, published by Inco AI, Inc. (a US company) with thinkingmachines/Inkling-2-Mini named as its base model, and strata-engine/Inkling-2-Mini-DFlash2 is upstream's re-quantised copy of it. Only these two: every other repository of incoai and of strata-engine stays refused unless it is listed here. Take the two out and the drafter is neither fetched nor asked for; the code does not change."
+  },
+  {
+   "id": "nemochonk",
+   "title": "NemoChonk-Nano-95B-A7B",
+   "maker": "Mistral AI",
+   "shape": "nemochonk",
+   "arch": ["nemochonk"],
+   "programs": ["strata-nemochonk", "strata-nemochonk-metal"],
+   "repos": [
+    "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+   ]
+  }
+ ],
+ "recommend": ["inkling-2-mini", "nemochonk"],
+ "excluded": ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "qwen36", "ornith", "qwen4-35b-a3b", "hy4-flash", "ling-3.2-air", "deepseek41", "qwen-image"],
+ "excluded_note": "ornith is in this list because Ornith is derived from Qwen (the owner's ruling of 2026-12-19).",
+ "not_named": ["Qwen", "Hy4", "HY-4", "Hunyuan", "Ling-3", "DeepSeek", "Ornith", "Swift 1.5", "Swift-1.5", "the Coder"],
+ "not_named_note": "The models the train leaves out, as people write their names. For wording only: the words the MCP server gives an assistant (its instructions and its tools' descriptions) hold none of them, and the self-test checks that. Nothing is allowed or refused by this list.",
+ "start_excluded": "refuse",
+ "network": {
+  "mode": "enforce",
+  "denied_hosts": ["modelscope.cn", "www.modelscope.cn", "modelscope.ai", "www.modelscope.ai"],
+  "release_repositories": ["Niko1221/Strata", "kingdonb/Strata"],
+  "release_assets": [
+   "^strata-feed(-[a-z0-9_-]+)?\\.json(\\.sig)?$",
+   "^install-manifest\\.txt$",
+   "^install\\.(sh|ps1)$",
+   "^test-trust\\.json$",
+   "^strata-(control|terminal)-",
+   "^strata-inkling-",
+   "^strata-nemochonk-"
+  ]
+ }
+}
