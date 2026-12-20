@@ -2326,7 +2326,8 @@ private:
         kv_bytes_ = c3plan::KV_BYTES_PER_TOKEN * static_cast<uint64_t>(kv_cap_) *
                     static_cast<uint64_t>(n_slots_);
         state_bytes_ = c3plan::MAMBA2_STATE_BYTES_PER_SLOT * static_cast<uint64_t>(n_slots_);
-        const uint64_t fixed = static_cast<uint64_t>(trunk_.bytes) + kv_bytes_ + state_bytes_ +
+        // cudaMemGetInfo() is called AFTER trunk_ is already allocated on device, so do not subtract trunk_.bytes twice.
+        const uint64_t fixed = kv_bytes_ + state_bytes_ +
                                kGpuScratchBytes + kGpuVramReserveBytes;
         uint64_t room = 0;
         if (static_cast<uint64_t>(free_b) > fixed) room = static_cast<uint64_t>(free_b) - fixed;
