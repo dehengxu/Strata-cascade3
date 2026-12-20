@@ -15,13 +15,13 @@
 //      slot), oldest first; the step shifts the window before the dot, so the newest input
 //      enters through tap 3 and the state keeps the window for the next token.
 //   3. dt = softplus(dt + dt_bias) per head; A = -exp(A_log) per head;
-//      decay = exp(dt * A) per head. dt enters through the decay only (Cascade-3 keeps the
-//      dt factor out of the B term; do not "fix" this to match other Mamba-2 code).
+//      decay = exp(dt * A) per head. dt also multiplies the B*x term (dB = dt * B), matching
+//      NVIDIA's modeling_nemotron_h.py mamba2 mixer: h = dA * h + dB * x.
 //   4. split the post-conv post-SiLU xBC: x [0,4096), B [4096,5120), C [5120,6144). B and C
 //      come from the convolved channels, one group of d_state per n_groups heads.
 //   5. SSM state update, slot-indexed FP32 (n_heads * head_dim * d_state = 524288 floats per
 //      layer per slot, laid out [head][head_dim][d_state]):
-//        h = decay * h + B * x
+//        h = decay * h + dt * B * x
 //        y = sum_state(C * h) + D * x        (D skip, per head)
 //   6. gated RMSNorm (Mamba-2 RMSNormGated, gate before the norm), group size 512, eps 1e-5:
 //        g = y * silu(z)
@@ -82,11 +82,17 @@ inline float c3_sigmoid(float x) {
 
 inline float c3_silu(float x) { return x * c3_sigmoid(x); }
 
-// decay = exp(softplus(dt_raw + dt_bias) * (-exp(a_log)))
-inline float c3_dt_decay(float dt_raw, float dt_bias, float a_log) {
+// dt = softplus(dt_raw + dt_bias) and decay = exp(dt * (-exp(a_log))), both returned: the
+// SSM state update needs dt for the B*x term (see c3_ssm_row_step), not only the decay.
+struct C3DtDecay {
+    float dt;
+    float decay;
+};
+
+inline C3DtDecay c3_dt_decay(float dt_raw, float dt_bias, float a_log) {
     const float dt = c3_softplus(dt_raw + dt_bias);
     const float a = -std::exp(a_log);
-    return std::exp(dt * a);
+    return {dt, std::exp(dt * a)};
 }
 
 // Causal conv1d step for one channel: the state is the last (d_conv-1)=3 raw inputs, oldest
@@ -101,13 +107,14 @@ inline float c3_conv1d_step(const float* conv_w, float conv_b, float* state, flo
     return c3_silu(acc);
 }
 
-// One SSM row (one (head, dim) pair), d_state entries: h = decay * h + B * x (in place),
-// returns sum_state(C * h) + d_skip * x. Sums run s = 0 .. d_state-1, in that order.
-inline float c3_ssm_row_step(float decay, const float* b, const float* c, float x, float d_skip,
-                             float* h, int d_state) {
+// One SSM row (one (head, dim) pair), d_state entries: h = decay * h + dt * B * x (in place;
+// dt multiplies B*x, as in NVIDIA's mamba2 mixer), returns sum_state(C * h) + d_skip * x.
+// Sums run s = 0 .. d_state-1, in that order.
+inline float c3_ssm_row_step(float dt, float decay, const float* b, const float* c, float x,
+                             float d_skip, float* h, int d_state) {
     float acc = 0.0f;
     for (int s = 0; s < d_state; ++s) {
-        h[s] = decay * h[s] + b[s] * x;
+        h[s] = decay * h[s] + dt * b[s] * x;
         acc += c[s] * h[s];
     }
     return acc + d_skip * x;
@@ -206,6 +213,7 @@ private:
 struct C3Mamba2Scratch {
     std::vector<float> in_proj;   // [10304]: z | xBC | dt
     std::vector<float> conv_out;  // [6144]: post-conv post-SiLU x | B | C
+    std::vector<float> dt;        // [64]
     std::vector<float> decay;     // [64]
     std::vector<float> y;         // [4096]: SSM output, then the normalized gated value
 };
@@ -228,6 +236,7 @@ inline void c3_mamba2_decode_step(const C3Mamba2Weights& w, C3Mamba2States& st, 
 
     sc.in_proj.resize(static_cast<size_t>(D::kInProjRows));
     sc.conv_out.resize(static_cast<size_t>(D::kXBC));
+    sc.dt.resize(static_cast<size_t>(D::kDt));
     sc.decay.resize(static_cast<size_t>(D::kDt));
     sc.y.resize(static_cast<size_t>(D::kDInner));
 
@@ -245,8 +254,11 @@ inline void c3_mamba2_decode_step(const C3Mamba2Weights& w, C3Mamba2States& st, 
 
     // 3. dt and decay per head
     const float* dt_raw = sc.in_proj.data() + D::kDInner + D::kXBC;
-    for (int h = 0; h < D::kDt; ++h)
-        sc.decay[static_cast<size_t>(h)] = c3_dt_decay(dt_raw[h], w.dt_bias[h], w.a_log[h]);
+    for (int h = 0; h < D::kDt; ++h) {
+        const C3DtDecay dd = c3_dt_decay(dt_raw[h], w.dt_bias[h], w.a_log[h]);
+        sc.dt[static_cast<size_t>(h)] = dd.dt;
+        sc.decay[static_cast<size_t>(h)] = dd.decay;
+    }
 
     // 4/5. SSM update and y, one (head, dim) row at a time
     const int heads_per_group = D::kNHeads / D::kNGroups;
@@ -259,7 +271,8 @@ inline void c3_mamba2_decode_step(const C3Mamba2Weights& w, C3Mamba2States& st, 
         float* y_row = sc.y.data() + static_cast<size_t>(h) * D::kHeadDim;
         for (int d = 0; d < D::kHeadDim; ++d)
             y_row[d] = c3_ssm_row_step(
-                sc.decay[static_cast<size_t>(h)], b_row, c_row, x_row[d], w.d_skip[h],
+                sc.dt[static_cast<size_t>(h)], sc.decay[static_cast<size_t>(h)], b_row, c_row,
+                x_row[d], w.d_skip[h],
                 ssm + (static_cast<size_t>(h) * D::kHeadDim + d) * D::kDState, D::kDState);
     }
 

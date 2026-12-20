@@ -20,7 +20,7 @@
 // c3_mamba2_zero_states_device):
 //   conv_state  [(d_conv-1)*6144 = 18432 floats per slot], [channel * 3 + t], t=2 newest
 //   ssm_state   [n_heads * head_dim * d_state = 524288 floats per slot], [(head*64+dim)*128 + s]
-//   scratch     c3_mamba2_device_scratch_floats() = 20608 floats (one slot, one step)
+//   scratch     kC3Mamba2DeviceScratchFloats = 20672 floats (one slot, one step)
 #pragma once
 
 #include "c3_mamba2_ref.hpp"
@@ -44,10 +44,10 @@ struct C3Mamba2DeviceWeights {
 };
 
 // Scratch a decode step needs on device, in floats: in_proj output (10304) + conv output
-// (6144) + decay (64) + normalized y (4096).
+// (6144) + dt (64) + decay (64) + normalized y (4096).
 inline constexpr size_t kC3Mamba2DeviceScratchFloats =
     static_cast<size_t>(C3Mamba2Dims::kInProjRows) + static_cast<size_t>(C3Mamba2Dims::kXBC) +
-    static_cast<size_t>(C3Mamba2Dims::kDt) + static_cast<size_t>(C3Mamba2Dims::kDInner);
+    2 * static_cast<size_t>(C3Mamba2Dims::kDt) + static_cast<size_t>(C3Mamba2Dims::kDInner);
 
 // Error check: an erroring cuda call returns its code from the enclosing function.
 #ifndef C3_MAMBA2_CUDA_CHECK
@@ -69,14 +69,16 @@ __global__ void c3_mamba2_gemv_kernel(const float* w, const float* x, float* y, 
 __global__ void c3_mamba2_conv_decode_kernel(const float* conv_weight, const float* conv_bias,
                                              const float* xbc_raw, float* conv_out, float* conv_state);
 
-// dt = softplus(dt_raw + dt_bias), decay = exp(dt * (-exp(A_log))), one head per thread.
+// dt = softplus(dt_raw + dt_bias) and decay = exp(dt * (-exp(A_log))), one head per thread;
+// both land in scratch (dt multiplies the B*x term in the SSM update).
 __global__ void c3_mamba2_dt_decay_kernel(const float* dt_raw, const float* dt_bias,
-                                          const float* a_log, float* decay);
+                                          const float* a_log, float* dt_out, float* decay);
 
 // SSM decode step, one (head, dim) row per thread over the slot's state:
-// h = decay * h + B * x (in place), y = sum_state(C * h) + D * x.
-__global__ void c3_mamba2_ssm_decode_kernel(const float* conv_out, const float* decay,
-                                            const float* d_skip, float* y, float* ssm_state);
+// h = decay * h + dt * B * x (in place), y = sum_state(C * h) + D * x.
+__global__ void c3_mamba2_ssm_decode_kernel(const float* conv_out, const float* dt,
+                                            const float* decay, const float* d_skip, float* y,
+                                            float* ssm_state);
 
 // Gated RMSNorm (gate before the norm), one 512-element group per block of 512 threads:
 // g = y * silu(z); y = norm_weight * g * rsqrt(mean_group(g^2) + eps), written in place.
@@ -141,16 +143,18 @@ __global__ void c3_mamba2_conv_decode_kernel(const float* conv_weight, const flo
 }
 
 __global__ void c3_mamba2_dt_decay_kernel(const float* dt_raw, const float* dt_bias,
-                                          const float* a_log, float* decay) {
+                                          const float* a_log, float* dt_out, float* decay) {
     const int h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= C3Mamba2Dims::kDt) return;
-    const float dt = dt_raw[h] + dt_bias[h];
-    const float softplus = dt > 20.0f ? dt : log1pf(expf(dt));
+    const float d = dt_raw[h] + dt_bias[h];
+    const float softplus = d > 20.0f ? d : log1pf(expf(d));
+    dt_out[h] = softplus;
     decay[h] = expf(softplus * (-expf(a_log[h])));
 }
 
-__global__ void c3_mamba2_ssm_decode_kernel(const float* conv_out, const float* decay,
-                                            const float* d_skip, float* y, float* ssm_state) {
+__global__ void c3_mamba2_ssm_decode_kernel(const float* conv_out, const float* dt,
+                                            const float* decay, const float* d_skip, float* y,
+                                            float* ssm_state) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;  // 0..4095 = head * head_dim + dim
     if (idx >= C3Mamba2Dims::kDInner) return;
     const int h = idx / C3Mamba2Dims::kHeadDim;
@@ -160,10 +164,11 @@ __global__ void c3_mamba2_ssm_decode_kernel(const float* conv_out, const float* 
                      static_cast<size_t>(g) * C3Mamba2Dims::kDState;
     float* state = ssm_state + static_cast<size_t>(idx) * C3Mamba2Dims::kDState;
     const float dec = decay[h];
+    const float dt_h = dt[h];
     const float x = conv_out[idx];
     float acc = 0.0f;
     for (int s = 0; s < C3Mamba2Dims::kDState; ++s) {
-        state[s] = dec * state[s] + b[s] * x;
+        state[s] = dec * state[s] + dt_h * b[s] * x;
         acc += c[s] * state[s];
     }
     y[idx] = acc + d_skip[h] * x;
@@ -211,10 +216,11 @@ cudaError_t c3_mamba2_decode_device(const C3Mamba2DeviceWeights& dw, int d_model
         scratch == nullptr)
         return cudaErrorInvalidValue;
 
-    // scratch layout: in_proj output | conv output | decay | normalized y
+    // scratch layout: in_proj output | conv output | dt | decay | normalized y
     float* ip = scratch;                               // [10304]: z | xBC | dt
     float* conv_out = ip + D::kInProjRows;             // [6144]: x | B | C
-    float* decay = conv_out + D::kXBC;                 // [64]
+    float* dt = conv_out + D::kXBC;                    // [64]
+    float* decay = dt + D::kDt;                        // [64]
     float* y = decay + D::kDt;                         // [4096]
 
     {
@@ -232,13 +238,14 @@ cudaError_t c3_mamba2_decode_device(const C3Mamba2DeviceWeights& dw, int d_model
     }
     {
         c3_mamba2_dt_decay_kernel<<<1, D::kDt, 0, stream>>>(ip + D::kDInner + D::kXBC, dw.dt_bias,
-                                                            dw.a_log, decay);
+                                                            dw.a_log, dt, decay);
         C3_MAMBA2_CUDA_CHECK(cudaGetLastError());
     }
     {
         const int block = 256;
         const int grid = (D::kDInner + block - 1) / block;
-        c3_mamba2_ssm_decode_kernel<<<grid, block, 0, stream>>>(conv_out, decay, dw.d_skip, y, ssm_state);
+        c3_mamba2_ssm_decode_kernel<<<grid, block, 0, stream>>>(conv_out, dt, decay, dw.d_skip, y,
+                                                                ssm_state);
         C3_MAMBA2_CUDA_CHECK(cudaGetLastError());
     }
     {
