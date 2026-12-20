@@ -16,15 +16,27 @@
 //
 // CLI:
 //   strata-cascade3 --plan-only [--ctx N] [--slots N]
-//   strata-cascade3 --serve [--model-dir DIR] [--backend cpu|cuda] [--ctx N] [--slots N]
-//                   [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]
+//   strata-cascade3 --serve [--model-dir DIR | --pack FILE.c3q] [--backend cpu|cuda] [--ctx N]
+//                   [--slots N] [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]
 //   strata-cascade3 --help
 //
 //   --model-dir DIR      the checkpoint directory: model.safetensors.index.json plus the BF16
-//                        shards, or a single model.safetensors.  Optional: without it the
-//                        session serves the protocol with weights unloaded and every GEN
-//                        answers ERR model_not_loaded.  With it, the weights load before the
-//                        READY banner and a load failure exits 2 before serving.
+//                        shards, or a single model.safetensors.  Optional: without a weight
+//                        source the session serves the protocol with weights unloaded and
+//                        every GEN answers ERR model_not_loaded.  With one, the weights load
+//                        before the READY banner and a load failure exits 2 before serving.
+//   --pack FILE          a .c3q weight pack from c3_quantize (quant/c3_q4g32.hpp owns the
+//                        format), instead of --model-dir: the two are one weight source each,
+//                        pass exactly one.  The routed experts keep the pack's Q4G32 bytes
+//                        byte for byte (5.35 MiB an expert against BF16's 19 MiB - the VRAM
+//                        pool on a 16 GB card holds about 2000 of the 2944 instead of about
+//                        500) and the expert GEMV is the Q4G32 warp-per-row kernel, not
+//                        cuBLAS.  The trunk rides the card in the engine's forms - BF16 stays
+//                        BF16 (a --keep-bf16-trunk pack), FP32 stays FP32, Q4G32 dequantizes
+//                        on the host at load (the card's trunk path never changes).  A
+//                        --backend cuda knob: --backend cpu, --cpu-fallback, or a binary
+//                        without the GPU engine exits 2 (the CPU references cannot read a
+//                        pack).
 //   --ctx N              the context ceiling per slot, in tokens (default 131072).  The
 //                        session caps every request at it; the plan line prints the KV cost.
 //                        A cuda serve caps it at the arch's context_length (the card-side KV
@@ -66,7 +78,8 @@
 //
 // Protocol (--serve): the session prints INFO engine=strata-cascade3-0 arch=nemotron_h_moe
 // backend=<cpu|cuda> max_ctx=<ctx> blocks=52 vocab=131072 slots=<n> weights=<loaded|unloaded>
-// gpu=<...> - the cuda path's gpu= field is cublas-bf16 - then READY <ctx> stop, then answers
+// gpu=<...> - the cuda path's gpu= field is cublas-bf16, or cublas-bf16+q4g32-experts when a
+// --pack serve loaded the quant experts - then READY <ctx> stop, then answers
 // GEN with T lines and a 5-field DONE (or ERR, and stays alive), STOP mid-request, QUIT/EXIT/EOF
 // a clean exit 0.  EOS ids 2 and 11 (the config's eos_token_ids).  The [c3] ... startup logs
 // share stdout with the protocol lines and all come before the INFO; the plan line is the first
@@ -88,6 +101,12 @@
 // about 500 slots on a 16 GB card after the trunk and the caches) is an LRU read cache, and a
 // miss streams one expert up on the serve stream.  --ctx below the arch's 131072 shrinks the
 // KV planes; --vram-experts-mb caps the pool.
+//
+// Memory (cuda backend, --pack): the routed experts pin as the pack's Q4G32 bytes (about
+// 15.4 GiB, 5.35 MiB an expert), so the VRAM pool over the pinned store holds about 2000 of
+// the 2944 on a 16 GB card instead of BF16's about 500.  The card-side trunk is the same
+// either way (BF16 and the FP32 vectors; a Q4G32-stored trunk dequantizes on the host at
+// load), so the pack's trunk storage changes the file's size and the load time, not the VRAM.
 //
 // Exit codes: 0 ran as asked (--plan-only printed its line, --serve ended on QUIT, EXIT or
 // EOF), 2 an operational error (bad arguments, a missing or wrong checkpoint, a load failure
@@ -191,6 +210,7 @@ void log_line(const std::string& msg) {
 
 struct Args {
     std::string model_dir;
+    std::string pack_path;  // a .c3q pack; the alternative weight source to --model-dir
     long long ctx = kDefaultCtx;
     int slots = 1;
     bool plan_only = false;
@@ -207,14 +227,21 @@ void usage() {
         "\n"
         "usage:\n"
         "  strata-cascade3 --plan-only [--ctx N] [--slots N]\n"
-        "  strata-cascade3 --serve [--model-dir DIR] [--backend cpu|cuda] [--ctx N] [--slots N]\n"
-        "                  [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]\n"
+        "  strata-cascade3 --serve [--model-dir DIR | --pack FILE.c3q] [--backend cpu|cuda] [--ctx N]\n"
+        "                  [--slots N] [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]\n"
         "  strata-cascade3 --help\n"
         "\n"
         "  --model-dir DIR      the checkpoint directory (model.safetensors.index.json plus its\n"
-        "                       BF16 shards, or a single model.safetensors).  Optional: without\n"
-        "                       it --serve runs with weights unloaded and GEN answers ERR\n"
-        "                       model_not_loaded.\n"
+        "                       BF16 shards, or a single model.safetensors).  Optional: without a\n"
+        "                       weight source --serve runs with weights unloaded and GEN answers\n"
+        "                       ERR model_not_loaded.\n"
+        "  --pack FILE          a .c3q weight pack from c3_quantize, instead of --model-dir (pass\n"
+        "                       one weight source).  The routed experts keep their Q4G32 bytes\n"
+        "                       (5.35 MiB an expert, not 19 - a 16 GB card's VRAM pool holds about\n"
+        "                       2000 of the 2944) and the trunk rides the card as the engine reads\n"
+        "                       it (BF16 as stored, Q4G32 dequantized at load).  A --backend cuda\n"
+        "                       knob: --backend cpu, --cpu-fallback, or a binary without the GPU\n"
+        "                       engine exits 2\n"
         "  --ctx N              the context ceiling per slot, tokens (default 131072)\n"
         "  --slots N            parallel slots (default 1); a GEN takes the next slot round-robin\n"
         "  --plan-only          print the '[c3] PLAN ...' line for --ctx/--slots and exit 0\n"
@@ -267,6 +294,8 @@ Args parse_args(int argc, char** argv) {
             std::exit(0);
         } else if (name == "--model-dir") {
             a.model_dir = value(name);
+        } else if (name == "--pack") {
+            a.pack_path = value(name);
         } else if (name == "--ctx") {
             const long long v = int_value(name);
             if (v < 1) die("--ctx must be at least 1 token");
@@ -304,6 +333,8 @@ Args parse_args(int argc, char** argv) {
     }
     if (a.plan_only && a.serve) die("--plan-only and --serve are two modes; pick one");
     if (!a.plan_only && !a.serve) die("pick a mode: --plan-only or --serve (try --help)");
+    if (!a.pack_path.empty() && !a.model_dir.empty())
+        die("--pack and --model-dir are two weight sources; pass exactly one");
     return a;
 }
 
@@ -1260,6 +1291,12 @@ std::string backend_diagnostics() {
 //   - the KV planes (BF16) and the Mamba-2 states (FP32) are the engine's own allocations,
 //     sized by init, never grown.
 //
+// The --pack serve is the same shape with c3_quantize's .c3q container as the weight source
+// (PackSource below): the routed experts are Q4G32, pin as stored (about 15.4 GiB), and run
+// the Q4G32 warp-per-row GEMV on the card (the engine's expert_dtype); the trunk tensors
+// upload in the engine's forms - BF16 as stored, FP32 as stored or rounded to BF16, a
+// Q4G32-stored trunk dequantized on the host at load (the card's trunk path never changes).
+//
 // The resident slot count (the plan's resident_experts) is computed, not guessed: the card's
 // free VRAM after the trunk is up, minus the KV the config sizes, the per-slot states, a
 // scratch and cuBLAS workspace allowance and the plan's 512 MiB reserve, divided by one
@@ -1474,6 +1511,288 @@ bool gpu_load_f32_dev(WeightSource& src, const std::string& name,
     return true;
 }
 
+// ---- the .c3q pack as the weight source (the --pack serve) --------------------
+//
+// c3_quantize's container (quant/c3_q4g32.hpp owns the format): a 24-byte header ('C3Q4',
+// version 1, the tensor count), a table of 160-byte entries, then every tensor's bytes back
+// to back.  The header and the table sit in memory (about 1 MB for the whole arch); a
+// tensor's bytes read on demand straight into the caller's buffer (the pinned expert store)
+// or a staging vector - a whole-file read would double a ~20 GB pack's footprint for
+// nothing, and each tensor is read once.
+
+class PackSource {
+public:
+    // Opens the file, reads and strictly parses the header and the whole table, and bounds
+    // every entry's data range against the file size.  A malformed pack fails here with a
+    // one-line reason, before any weight byte moves.
+    bool open(const std::string& path, std::string& err) {
+        file_.open(path, std::ios::binary);
+        if (!file_) {
+            err = "cannot open the pack";
+            return false;
+        }
+        file_.seekg(0, std::ios::end);
+        const std::streamoff end = file_.tellg();
+        if (end <= 0) {
+            err = "cannot size the pack (empty or unseekable)";
+            return false;
+        }
+        file_size_ = static_cast<uint64_t>(end);
+        if (file_size_ < quant::kC3Q4HeaderBytes + quant::kC3Q4EntryBytes) {
+            err = std::to_string(file_size_) + " bytes: smaller than a header and one entry";
+            return false;
+        }
+        quant::C3Q4PackHeader h;
+        {
+            std::vector<uint8_t> head(quant::kC3Q4HeaderBytes);
+            file_.seekg(0);
+            file_.read(reinterpret_cast<char*>(head.data()),
+                       static_cast<std::streamsize>(head.size()));
+            if (!file_ || !quant::c3_q4g32_pack_header_parse(head.data(), head.size(), h, err)) {
+                if (file_ && err.empty()) err = "the pack header did not parse";
+                return false;
+            }
+        }
+        const uint64_t table_bytes =
+            static_cast<uint64_t>(h.n_tensors) * quant::kC3Q4EntryBytes;
+        if (file_size_ < quant::kC3Q4HeaderBytes + table_bytes) {
+            err = "the table of " + std::to_string(h.n_tensors) + " tensors does not fit in " +
+                  std::to_string(file_size_) + " bytes";
+            return false;
+        }
+        // One buffer: the header in front, the table after it - the entry parser's shape.
+        std::vector<uint8_t> head_table(
+            static_cast<size_t>(quant::kC3Q4HeaderBytes + table_bytes));
+        file_.seekg(0);
+        file_.read(reinterpret_cast<char*>(head_table.data()),
+                   static_cast<std::streamsize>(head_table.size()));
+        if (!file_) {
+            err = "reading the " + std::to_string(head_table.size()) + "-byte table failed";
+            return false;
+        }
+        entries_.reserve(static_cast<size_t>(h.n_tensors));
+        for (uint32_t i = 0; i < h.n_tensors; ++i) {
+            quant::C3Q4PackEntry e;
+            if (!quant::c3_q4g32_pack_entry_parse(head_table.data(), head_table.size(), i, e,
+                                                  err)) {
+                err = "tensor entry " + std::to_string(i) + ": " + err;
+                return false;
+            }
+            if (e.data_offset > file_size_ || e.data_bytes > file_size_ - e.data_offset) {
+                err = "tensor '" + e.name + "': its " + std::to_string(e.data_bytes) +
+                      " bytes at " + std::to_string(e.data_offset) + " do not fit in " +
+                      std::to_string(file_size_) + " bytes";
+                return false;
+            }
+            if (!by_name_.emplace(e.name, entries_.size()).second) {
+                err = "tensor '" + e.name + "' appears twice in the table";
+                return false;
+            }
+            entries_.push_back(std::move(e));
+        }
+        path_ = path;
+        return true;
+    }
+
+    const std::string& path() const { return path_; }
+    size_t n_tensors() const { return entries_.size(); }
+    // True when a Q4G32 trunk tensor dequantized at load (the serve line reports it).
+    bool trunk_dequant() const { return trunk_dequant_; }
+
+    const quant::C3Q4PackEntry* find(const std::string& name) const {
+        const auto it = by_name_.find(name);
+        return it == by_name_.end() ? nullptr : &entries_[it->second];
+    }
+
+    static const char* dtype_name(uint8_t dtype) {
+        switch (dtype) {
+        case quant::kC3Q4DtypeFP32: return "FP32";
+        case quant::kC3Q4DtypeBF16: return "BF16";
+        case quant::kC3Q4DtypeQ4G32: return "Q4G32";
+        default: return "unknown";
+        }
+    }
+
+    // The tensor's bytes as the engine's BF16: BF16 copies as stored, FP32 rounds to BF16
+    // (round to nearest even, the cache helper's form), Q4G32 dequantizes row-wise then
+    // rounds.  The shape check is the same gate the checkpoint path runs per tensor.
+    bool bf16_bytes(const std::string& name, std::initializer_list<uint64_t> dims,
+                    std::vector<uint8_t>& out, std::string& err) {
+        const quant::C3Q4PackEntry* e = find_checked(name, err);
+        if (e == nullptr || !shape_ok(*e, name, dims, err)) return false;
+        if (e->dtype == quant::kC3Q4DtypeBF16) return bytes(name, out, err);
+        if (e->dtype == quant::kC3Q4DtypeFP32) {
+            std::vector<uint8_t> raw;
+            if (!bytes(name, raw, err)) return false;
+            const size_t n = raw.size() / 4;
+            out.resize(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t h = c3_f32_to_bf16_rne(c3_sf_le_f32(raw.data() + i * 4));
+                out[i * 2] = static_cast<uint8_t>(h & 0xffu);
+                out[i * 2 + 1] = static_cast<uint8_t>(h >> 8);
+            }
+            return true;
+        }
+        // Q4G32: the rows sit back to back, c3_q4g32_row_bytes(cols) each; dequantize one
+        // row at a time (the rows' packed bytes come straight from the file).
+        const int cols = static_cast<int>(e->cols);
+        const size_t row_b = quant::c3_q4g32_row_bytes(cols);
+        if (e->rows == 0 || row_b == 0 || e->data_bytes != static_cast<uint64_t>(e->rows) * row_b) {
+            err = "'" + name + "': a Q4G32 tensor needs rows x row_bytes(" +
+                  std::to_string(cols) + ") bytes, has " + std::to_string(e->data_bytes);
+            return false;
+        }
+        std::vector<uint8_t> raw;
+        if (!bytes(name, raw, err)) return false;
+        out.resize(static_cast<size_t>(e->rows) * static_cast<size_t>(cols) * 2u);
+        std::vector<float> row(static_cast<size_t>(cols));
+        for (uint32_t r = 0; r < e->rows; ++r) {
+            quant::c3_q4g32_dequant_row(raw.data() + static_cast<size_t>(r) * row_b, cols,
+                                        row.data());
+            uint8_t* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols) * 2u;
+            for (int c = 0; c < cols; ++c) {
+                const uint16_t h = c3_f32_to_bf16_rne(row[static_cast<size_t>(c)]);
+                dst[c * 2] = static_cast<uint8_t>(h & 0xffu);
+                dst[c * 2 + 1] = static_cast<uint8_t>(h >> 8);
+            }
+        }
+        trunk_dequant_ = true;
+        return true;
+    }
+
+    // The tensor as FP32 floats: FP32 copies as stored (the pack is little-endian, as the
+    // host), BF16 widens, Q4G32 dequantizes.
+    bool f32_vec(const std::string& name, std::initializer_list<uint64_t> dims,
+                 std::vector<float>& out, std::string& err) {
+        const quant::C3Q4PackEntry* e = find_checked(name, err);
+        if (e == nullptr || !shape_ok(*e, name, dims, err)) return false;
+        const uint64_t numel =
+            e->cols == 1 ? static_cast<uint64_t>(e->rows)
+                         : static_cast<uint64_t>(e->rows) * static_cast<uint64_t>(e->cols);
+        if (e->dtype == quant::kC3Q4DtypeFP32) {
+            std::vector<uint8_t> raw;
+            if (!bytes(name, raw, err)) return false;
+            if (raw.size() != static_cast<size_t>(numel) * 4u) {
+                err = "'" + name + "': " + std::to_string(raw.size()) + " bytes is not " +
+                      std::to_string(numel) + " FP32 elements";
+                return false;
+            }
+            out.resize(static_cast<size_t>(numel));
+            std::memcpy(out.data(), raw.data(), raw.size());
+            return true;
+        }
+        if (e->dtype == quant::kC3Q4DtypeBF16) {
+            std::vector<uint8_t> raw;
+            if (!bytes(name, raw, err)) return false;
+            if (raw.size() != static_cast<size_t>(numel) * 2u) {
+                err = "'" + name + "': " + std::to_string(raw.size()) + " bytes is not " +
+                      std::to_string(numel) + " BF16 elements";
+                return false;
+            }
+            out.resize(static_cast<size_t>(numel));
+            for (size_t i = 0; i < out.size(); ++i)
+                out[i] = c3_sf_le_bf16_to_f32(raw[i * 2] |
+                                              static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+            return true;
+        }
+        // Q4G32, as bf16_bytes above: rows of row_bytes(cols) bytes, dequantized one row at
+        // a time.  The entry parser already pinned data_bytes to the row footprint.
+        const int cols = static_cast<int>(e->cols);
+        const size_t row_b = quant::c3_q4g32_row_bytes(cols);
+        if (e->rows == 0 || row_b == 0 ||
+            e->data_bytes != static_cast<uint64_t>(e->rows) * row_b ||
+            numel != static_cast<uint64_t>(e->rows) * static_cast<uint64_t>(e->cols)) {
+            err = "'" + name + "': a Q4G32 tensor needs rows x row_bytes(" +
+                  std::to_string(cols) + ") bytes, has " + std::to_string(e->data_bytes);
+            return false;
+        }
+        std::vector<uint8_t> raw;
+        if (!bytes(name, raw, err)) return false;
+        out.resize(static_cast<size_t>(numel));
+        std::vector<float> row(static_cast<size_t>(cols));
+        for (uint32_t r = 0; r < e->rows; ++r)
+            quant::c3_q4g32_dequant_row(raw.data() + static_cast<size_t>(r) * row_b, cols,
+                                        out.data() + static_cast<size_t>(r) * row.size());
+        trunk_dequant_ = true;
+        return true;
+    }
+
+    // The tensor's bytes as stored, straight into the caller's buffer (the pinned expert
+    // store's slot slice): a verbatim read, no conversion anywhere.
+    bool read_into(const std::string& name, uint8_t* dst, size_t want, std::string& err) {
+        const quant::C3Q4PackEntry* e = find_checked(name, err);
+        if (e == nullptr) return false;
+        if (e->data_bytes != want) {
+            err = "'" + name + "': the pack holds " + std::to_string(e->data_bytes) +
+                  " bytes, the slot wants " + std::to_string(want);
+            return false;
+        }
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(e->data_offset));
+        file_.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(want));
+        if (!file_) {
+            err = "'" + name + "': reading " + std::to_string(want) + " bytes at " +
+                  std::to_string(e->data_offset) + " failed";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const quant::C3Q4PackEntry* find_checked(const std::string& name, std::string& err) const {
+        const quant::C3Q4PackEntry* e = find(name);
+        if (e == nullptr) err = "'" + name + "': no tensor in the pack";
+        return e;
+    }
+
+    // The pack's two shapes: a 2-D entry stores the matrix as rows x cols (the checkpoint's
+    // own row-major order); an exact entry is flat (rows = the element count, cols = 1) and
+    // matches any layout whose element count it equals - the bytes are the same order.
+    static bool shape_ok(const quant::C3Q4PackEntry& e, const std::string& name,
+                         std::initializer_list<uint64_t> dims, std::string& err) {
+        uint64_t want_numel = 1;
+        for (const uint64_t d : dims) want_numel *= d;
+        if (e.cols == 1) {
+            if (static_cast<uint64_t>(e.rows) == want_numel) return true;
+            err = "'" + name + "' is " + std::to_string(e.rows) + " elements flat; the run needs " +
+                  std::to_string(want_numel);
+            return false;
+        }
+        if (dims.size() == 2 && static_cast<uint64_t>(e.rows) == *dims.begin() &&
+            static_cast<uint64_t>(e.cols) == *(dims.begin() + 1))
+            return true;
+        std::string want_s;
+        for (const uint64_t d : dims)
+            want_s += (want_s.empty() ? "" : " x ") + std::to_string(d);
+        err = "'" + name + "' is [" + std::to_string(e.rows) + " x " + std::to_string(e.cols) +
+              "]; the run needs [" + want_s + "]";
+        return false;
+    }
+
+    bool bytes(const std::string& name, std::vector<uint8_t>& out, std::string& err) {
+        const quant::C3Q4PackEntry* e = find_checked(name, err);
+        if (e == nullptr) return false;
+        out.resize(static_cast<size_t>(e->data_bytes));
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(e->data_offset));
+        file_.read(reinterpret_cast<char*>(out.data()),
+                   static_cast<std::streamsize>(out.size()));
+        if (!file_) {
+            err = "'" + name + "': reading " + std::to_string(e->data_bytes) + " bytes at " +
+                  std::to_string(e->data_offset) + " failed";
+            return false;
+        }
+        return true;
+    }
+
+    std::ifstream file_;
+    std::string path_;
+    uint64_t file_size_ = 0;
+    std::vector<quant::C3Q4PackEntry> entries_;
+    std::unordered_map<std::string, size_t> by_name_;
+    bool trunk_dequant_ = false;
+};
+
 // ---- the serving engine -------------------------------------------------------
 
 class GpuEngine {
@@ -1499,6 +1818,10 @@ public:
     }
 
     bool loaded() const { return loaded_; }
+    bool pack_mode() const { return pack_mode_; }
+    // The pack's trunk storage needed a dequant at load (the serve line reports it).
+    bool pack_trunk_dequant() const { return pack_.trunk_dequant(); }
+    uint64_t expert_bytes() const { return expert_bytes_; }
 
     // The checkpoint -> the card: validate every header, upload the trunk, size the expert
     // pool from the free VRAM, init the engine, attach, and fill the pinned expert store.
@@ -1522,7 +1845,33 @@ public:
         return true;
     }
 
-    // The protocol's decode step, the CPU engine's shape: the first call of a request
+    // The .c3q pack -> the card: the same shape as load(), the pack as the weight source.
+    // The routed experts keep the pack's Q4G32 bytes (the engine's pool and pinned store
+    // hold them as stored; the expert GEMV is the Q4G32 warp-per-row kernel); the trunk
+    // tensors upload in the engine's forms - BF16 as stored, FP32 as stored or rounded to
+    // BF16, a Q4G32-stored trunk dequantized on the host at load (the card's trunk path
+    // never changes).
+    bool load_pack(const std::string& pack_path, double vram_experts_mb, std::string& err) {
+        if (!pack_.open(pack_path, err)) {
+            err = pack_path + ": " + err;
+            return false;
+        }
+        if (cudaStreamCreate(&stream_) != cudaSuccess) {
+            err = std::string("cudaStreamCreate: ") + cudaGetErrorString(cudaGetLastError());
+            stream_ = nullptr;
+            return false;
+        }
+        pack_mode_ = true;
+        expert_dtype_ = gpu::C3GpuExpertDtype::Q4G32;
+        if (!validate_experts(err)) return false;
+        if (!load_trunk(err)) return false;
+        int resident = 0;
+        if (!compute_resident_slots(vram_experts_mb, resident, err)) return false;
+        if (!init_engine(resident, err)) return false;
+        if (!fill_pinned_experts(err)) return false;
+        loaded_ = true;
+        return true;
+    }
     // prefills the whole prompt (each decode_step's argmax is discarded but the last one's,
     // which is the first generated token) and every later call feeds the last generated
     // token.  Greedy only - the card computes the argmax; there are no logits to sample.
@@ -1591,8 +1940,10 @@ public:
 
 private:
     // Every routed expert's header, before anything allocates: a wrong checkpoint fails
-    // here instead of after the 54.7 GiB pinned store exists.
+    // here instead of after the 54.7 GiB pinned store exists.  The pack path runs the same
+    // gate over the pack's table (validate_experts_pack below).
     bool validate_experts(std::string& err) {
+        if (pack_mode_) return validate_experts_pack(err);
         const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
         const uint64_t ii = static_cast<uint64_t>(cfg_.moe_intermediate);
         for (int b = 0; b < cfg_.num_blocks(); ++b) {
@@ -1613,7 +1964,73 @@ private:
         return true;
     }
 
+    // The routed expert set's entries, before anything allocates: the same gate as the
+    // checkpoint path, over the pack's table.  Every routed expert must be Q4G32 - a matrix
+    // the pack did not quantize is an error, not a silent mixed serve (c3_quantize never
+    // writes one).
+    bool validate_experts_pack(std::string& err) {
+        const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t ii = static_cast<uint64_t>(cfg_.moe_intermediate);
+        const uint64_t up_want =
+            quant::c3_q4g32_expert_up_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+        const uint64_t down_want = static_cast<uint64_t>(cfg_.hidden_size) *
+                                   quant::c3_q4g32_row_bytes(cfg_.moe_intermediate);
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            const BlockSpec& blk = cfg_.blocks[static_cast<size_t>(b)];
+            if (blk.kind != BlockKind::MOE) continue;
+            for (int e = 0; e < cfg_.n_experts; ++e) {
+                const std::string ex = tensor_name(b, ".mixer.experts.") + std::to_string(e);
+                const std::string up_name = ex + ".up_proj.weight";
+                const quant::C3Q4PackEntry* up = pack_.find(up_name);
+                if (up == nullptr) {
+                    err = "'" + up_name + "': no tensor in the pack";
+                    return false;
+                }
+                if (up->dtype != quant::kC3Q4DtypeQ4G32) {
+                    err = "'" + up_name + "' is " + PackSource::dtype_name(up->dtype) +
+                          "; the routed experts are Q4G32 in a .c3q pack";
+                    return false;
+                }
+                if (up->rows != ii || up->cols != dd) {
+                    err = "'" + up_name + "' is [" + std::to_string(up->rows) + " x " +
+                          std::to_string(up->cols) + "]; the run needs [" + std::to_string(ii) +
+                          " x " + std::to_string(dd) + "]";
+                    return false;
+                }
+                if (up->data_bytes != up_want) {
+                    err = "'" + up_name + "' is " + std::to_string(up->data_bytes) +
+                          " bytes; the Q4G32 shape needs " + std::to_string(up_want);
+                    return false;
+                }
+                const std::string down_name = ex + ".down_proj.weight";
+                const quant::C3Q4PackEntry* down = pack_.find(down_name);
+                if (down == nullptr) {
+                    err = "'" + down_name + "': no tensor in the pack";
+                    return false;
+                }
+                if (down->dtype != quant::kC3Q4DtypeQ4G32) {
+                    err = "'" + down_name + "' is " + PackSource::dtype_name(down->dtype) +
+                          "; the routed experts are Q4G32 in a .c3q pack";
+                    return false;
+                }
+                if (down->rows != dd || down->cols != ii) {
+                    err = "'" + down_name + "' is [" + std::to_string(down->rows) + " x " +
+                          std::to_string(down->cols) + "]; the run needs [" + std::to_string(dd) +
+                          " x " + std::to_string(ii) + "]";
+                    return false;
+                }
+                if (down->data_bytes != down_want) {
+                    err = "'" + down_name + "' is " + std::to_string(down->data_bytes) +
+                          " bytes; the Q4G32 shape needs " + std::to_string(down_want);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     bool load_trunk(std::string& err) {
+        if (pack_mode_) return load_trunk_pack(err);
         GpuUploader up;
         if (!up.init(kGpuStageBytes, stream_, err)) return false;
         const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
@@ -1739,6 +2156,159 @@ private:
         return true;
     }
 
+    // The upload tail the pack's trunk helpers share: one device allocation (tracked in
+    // trunk_.bytes) and one chunked pinned-stage copy on the serve stream - the same shape
+    // gpu_load_bf16_dev / gpu_load_f32_dev run over the checkpoint.
+    bool gpu_upload_dev(const std::string& name, const void* data, size_t bytes, GpuUploader& up,
+                        const void** dev_out, std::string& err) {
+        void* dev = trunk_.alloc(bytes, err, "'" + name + "'");
+        if (dev == nullptr) return false;
+        const cudaError_t rc = up.h2d(dev, data, bytes);
+        if (rc != cudaSuccess) {
+            err = "'" + name + "': the host-to-device copy failed: " + cudaGetErrorString(rc);
+            return false;
+        }
+        *dev_out = dev;
+        return true;
+    }
+
+    // One trunk tensor from the pack as the engine's BF16 device bytes (PackSource::bf16_bytes
+    // carries the dtype rules), and one as FP32 device bytes.
+    bool pack_bf16_dev(const std::string& name, std::initializer_list<uint64_t> dims,
+                       GpuUploader& up, const void** dev_out, std::string& err) {
+        std::vector<uint8_t> raw;
+        if (!pack_.bf16_bytes(name, dims, raw, err)) return false;
+        return gpu_upload_dev(name, raw.data(), raw.size(), up, dev_out, err);
+    }
+
+    bool pack_f32_dev(const std::string& name, std::initializer_list<uint64_t> dims,
+                      GpuUploader& up, const void** dev_out, std::string& err) {
+        std::vector<float> v;
+        if (!pack_.f32_vec(name, dims, v, err)) return false;
+        return gpu_upload_dev(name, v.data(), v.size() * sizeof(float), up, dev_out, err);
+    }
+
+    // The trunk from the pack: the same tensor list as the checkpoint path above, the pack's
+    // dtype rules (bf16_bytes / f32_vec), the same shapes and the same device layout.
+    bool load_trunk_pack(std::string& err) {
+        GpuUploader up;
+        if (!up.init(kGpuStageBytes, stream_, err)) return false;
+        const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t vv = static_cast<uint64_t>(cfg_.vocab_size);
+        const uint64_t qd = static_cast<uint64_t>(cfg_.attn_q_dim());
+        const uint64_t kvd = static_cast<uint64_t>(cfg_.attn_kv_dim());
+        const uint64_t ipr = static_cast<uint64_t>(cfg_.mamba_in_proj_rows());
+        const uint64_t di = static_cast<uint64_t>(cfg_.mamba_d_inner());
+        const uint64_t cd = static_cast<uint64_t>(cfg_.mamba_conv_dim());
+        const uint64_t dc = static_cast<uint64_t>(cfg_.mamba_d_conv);
+        const uint64_t nh = static_cast<uint64_t>(cfg_.mamba_n_heads);
+        const uint64_t si = static_cast<uint64_t>(cfg_.shared_expert_intermediate);
+        const void* dev = nullptr;
+
+        if (!pack_bf16_dev("backbone.embeddings.weight", {vv, dd}, up, &dev, err)) return false;
+        trunk_.trunk.embed = dev;
+
+        // The 52 block pre-norms, one device buffer, one slice per block (block-major, what
+        // C3GpuTrunkDeviceWeights.block_norms documents).
+        void* norms = trunk_.alloc(static_cast<size_t>(cfg_.num_blocks()) * static_cast<size_t>(dd) *
+                                       sizeof(float),
+                                   err, "the 52 block pre-norms");
+        if (norms == nullptr) return false;
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            std::vector<float> v;
+            if (!pack_.f32_vec(tensor_name(b, ".norm.weight"), {dd}, v, err)) return false;
+            const cudaError_t rc =
+                up.h2d(static_cast<uint8_t*>(norms) + static_cast<size_t>(b) * static_cast<size_t>(dd) *
+                                                            sizeof(float),
+                       v.data(), v.size() * sizeof(float));
+            if (rc != cudaSuccess) {
+                err = "'" + tensor_name(b, ".norm.weight") + "': the host-to-device copy failed: " +
+                      cudaGetErrorString(rc);
+                return false;
+            }
+        }
+        trunk_.trunk.block_norms = norms;
+
+        if (!pack_f32_dev("backbone.norm_f.weight", {dd}, up, &dev, err)) return false;
+        trunk_.trunk.final_norm = dev;
+        if (!pack_bf16_dev("lm_head.weight", {vv, dd}, up, &dev, err)) return false;
+        trunk_.trunk.lm_head = dev;
+
+        trunk_.mamba.assign(static_cast<size_t>(cfg_.num_mamba), gpu::bridge::BridgeMambaBlock{});
+        trunk_.attn.assign(static_cast<size_t>(cfg_.num_attention), gpu::bridge::BridgeAttnBlock{});
+        trunk_.moe.assign(static_cast<size_t>(cfg_.num_moe), gpu::bridge::BridgeMoeBlock{});
+        moe_block_of_idx_.assign(static_cast<size_t>(cfg_.num_moe), -1);
+
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            const BlockSpec& blk = cfg_.blocks[static_cast<size_t>(b)];
+            switch (blk.kind) {
+            case BlockKind::MAMBA2: {
+                gpu::bridge::BridgeMambaBlock& m = trunk_.mamba[static_cast<size_t>(blk.mamba_idx)];
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.in_proj.weight"), {ipr, dd}, up,
+                                   &m.in_proj, err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.conv1d.weight"), {cd, 1, dc}, up,
+                                  &m.conv_weight, err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.conv1d.bias"), {cd}, up, &m.conv_bias,
+                                  err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.A_log"), {nh}, up, &m.a_log, err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.dt_bias"), {nh}, up, &m.dt_bias, err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.D"), {nh}, up, &m.d_skip, err)) return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.norm.weight"), {di}, up, &m.norm_weight,
+                                  err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.out_proj.weight"), {dd, di}, up,
+                                   &m.out_proj, err))
+                    return false;
+                break;
+            }
+            case BlockKind::ATTENTION: {
+                gpu::bridge::BridgeAttnBlock& a = trunk_.attn[static_cast<size_t>(blk.attn_idx)];
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.q_proj.weight"), {qd, dd}, up, &a.wq,
+                                   err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.k_proj.weight"), {kvd, dd}, up, &a.wk,
+                                   err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.v_proj.weight"), {kvd, dd}, up, &a.wv,
+                                   err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.o_proj.weight"), {dd, qd}, up, &a.wo,
+                                   err))
+                    return false;
+                break;
+            }
+            case BlockKind::MOE: {
+                gpu::bridge::BridgeMoeBlock& e = trunk_.moe[static_cast<size_t>(blk.moe_idx)];
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.gate.weight"),
+                                   {static_cast<uint64_t>(cfg_.n_experts), dd}, up, &e.gate, err))
+                    return false;
+                if (!pack_f32_dev(tensor_name(b, ".mixer.gate.e_score_correction_bias"),
+                                  {static_cast<uint64_t>(cfg_.n_experts)}, up,
+                                  &e.e_score_correction_bias, err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.shared_experts.up_proj.weight"), {si, dd},
+                                   up, &e.shared_up, err))
+                    return false;
+                if (!pack_bf16_dev(tensor_name(b, ".mixer.shared_experts.down_proj.weight"),
+                                   {dd, si}, up, &e.shared_down, err))
+                    return false;
+                moe_block_of_idx_[static_cast<size_t>(blk.moe_idx)] = b;
+                break;
+            }
+            }
+        }
+
+        trunk_.trunk.mamba = trunk_.mamba.data();
+        trunk_.trunk.attn = trunk_.attn.data();
+        trunk_.trunk.moe = trunk_.moe.data();
+        return true;
+    }
+
     // The expert pool: the card's free VRAM after the trunk is up, minus the KV planes the
     // config sizes, the per-slot Mamba-2 states, the scratch/workspace allowance and the
     // plan's reserve, in whole experts - the plan's resident_experts, measured where it can
@@ -1750,7 +2320,10 @@ private:
             err = std::string("cudaMemGetInfo: ") + cudaGetErrorString(rc);
             return false;
         }
-        expert_bytes_ = gpu::c3_gpu_routed_expert_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+        // One expert's bytes in the serve's storage dtype (the checkpoint's BF16, or the
+        // pack's Q4G32) - the pool slot's stride and the pinned store's per-expert stride.
+        expert_bytes_ = gpu::c3_gpu_routed_expert_bytes_of(expert_dtype_, cfg_.hidden_size,
+                                                           cfg_.moe_intermediate);
         kv_bytes_ = c3plan::KV_BYTES_PER_TOKEN * static_cast<uint64_t>(kv_cap_) *
                     static_cast<uint64_t>(n_slots_);
         state_bytes_ = c3plan::MAMBA2_STATE_BYTES_PER_SLOT * static_cast<uint64_t>(n_slots_);
@@ -1778,6 +2351,7 @@ private:
         gpu::C3GpuConfig gcfg;
         gcfg.n_slots = n_slots_;
         gcfg.kv_capacity = kv_cap_;
+        gcfg.expert_dtype = expert_dtype_;
         gcfg.block_kinds.reserve(static_cast<size_t>(cfg_.num_blocks()));
         for (const BlockSpec& b : cfg_.blocks) gcfg.block_kinds.push_back(b.kind);
         std::string gerr;
@@ -1818,6 +2392,7 @@ private:
     // The whole routed set, byte by byte, into the pinned store: up first, then down, the
     // layout c3_gpu_routed_expert_bytes documents and decode_step's offsets assume.
     bool fill_pinned_experts(std::string& err) {
+        if (pack_mode_) return fill_pinned_experts_pack(err);
         const size_t expert_bytes = gpu::bridge::c3_gpu_bridge_expert_bytes(eng_);
         const size_t up_bytes =
             static_cast<size_t>(cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden_size) * 2u;
@@ -1842,6 +2417,48 @@ private:
                 if (!copy_expert_matrix(ex + ".up_proj.weight", up_elems, dst, buf, err))
                     return false;
                 if (!copy_expert_matrix(ex + ".down_proj.weight", up_elems, dst + up_bytes, buf, err))
+                    return false;
+            }
+            if ((m + 1) % 8 == 0 || m + 1 == cfg_.num_moe) {
+                char buf2[96];
+                std::snprintf(buf2, sizeof buf2, "gpu: pinned experts %d/%d",
+                              (m + 1) * cfg_.n_experts, cfg_.num_moe * cfg_.n_experts);
+                log_line(buf2);
+            }
+        }
+        return true;
+    }
+
+    // The whole routed set from the pack, byte by byte, as stored: the up matrix's packed
+    // rows then the down matrix's, the layout quant::c3_q4g32_expert_bytes documents and
+    // decode_step's Q4G32 offsets assume.  No conversion anywhere - the Q4G32 bytes go
+    // straight from the file into the pinned store.
+    bool fill_pinned_experts_pack(std::string& err) {
+        const uint64_t expert_bytes =
+            gpu::c3_gpu_routed_expert_bytes_q4g32(cfg_.hidden_size, cfg_.moe_intermediate);
+        const uint64_t up_bytes =
+            quant::c3_q4g32_expert_up_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+        if (gpu::bridge::c3_gpu_bridge_expert_bytes(eng_) != static_cast<size_t>(expert_bytes)) {
+            err = "the pinned expert store: one expert is " +
+                  std::to_string(gpu::bridge::c3_gpu_bridge_expert_bytes(eng_)) +
+                  " bytes, not the " + std::to_string(expert_bytes) +
+                  " the pack's Q4G32 shape says";
+            return false;
+        }
+        for (int m = 0; m < cfg_.num_moe; ++m) {
+            const int b = moe_block_of_idx_[static_cast<size_t>(m)];
+            for (int e = 0; e < cfg_.n_experts; ++e) {
+                const int gid = gpu::c3_gpu_expert_gid(m, e, cfg_.n_experts);
+                uint8_t* dst = gpu::bridge::c3_gpu_bridge_pinned_expert_bytes(eng_, gid);
+                if (dst == nullptr) {
+                    err = "the pinned expert store: gid " + std::to_string(gid) + " is out of range";
+                    return false;
+                }
+                const std::string ex = tensor_name(b, ".mixer.experts.") + std::to_string(e);
+                if (!pack_.read_into(ex + ".up_proj.weight", dst, static_cast<size_t>(up_bytes), err))
+                    return false;
+                if (!pack_.read_into(ex + ".down_proj.weight", dst + up_bytes,
+                                     static_cast<size_t>(expert_bytes - up_bytes), err))
                     return false;
             }
             if ((m + 1) % 8 == 0 || m + 1 == cfg_.num_moe) {
@@ -1891,10 +2508,14 @@ private:
     bool ctx_clamped_ = false;
 
     WeightSource src_;
+    PackSource pack_;                         // the --pack weight source (the quant serve)
     cudaStream_t stream_ = nullptr;
     gpu::bridge::C3GpuBridge eng_ = nullptr;  // owns the engine's pools and pinned store
     GpuTrunk trunk_;                          // owns the trunk's device buffers and the mirrors
     std::vector<int> moe_block_of_idx_;       // moe_idx -> block number (the HF names need it)
+
+    gpu::C3GpuExpertDtype expert_dtype_ = gpu::C3GpuExpertDtype::BF16;  // BF16 or the pack's Q4G32
+    bool pack_mode_ = false;
 
     uint64_t expert_bytes_ = 0;
     uint64_t kv_bytes_ = 0;
@@ -1946,10 +2567,14 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
                  std::to_string(cfg.context_length) + ": the card-side KV planes size to " +
                  std::to_string(engine.kv_capacity()) + " and the session caps every request there");
     std::string err;
-    if (!a.model_dir.empty()) {
+    if (!a.pack_path.empty() || !a.model_dir.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (!engine.load(a.model_dir, a.vram_experts_mb, err))
-            return gpu_fail("the engine start failed: " + err, a.cpu_fallback);
+        bool loaded = false;
+        if (!a.pack_path.empty())
+            loaded = engine.load_pack(a.pack_path, a.vram_experts_mb, err);
+        else
+            loaded = engine.load(a.model_dir, a.vram_experts_mb, err);
+        if (!loaded) return gpu_fail("the engine start failed: " + err, a.cpu_fallback);
         const double secs =
             std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t0)
                 .count();
@@ -1959,6 +2584,12 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
                           (double)engine.trunk_bytes() / (1024.0 * 1024.0 * 1024.0), secs);
             log_line(buf);
         }
+        if (engine.pack_mode())
+            log_line("gpu: pack " + a.pack_path + ": the trunk " +
+                     (engine.pack_trunk_dequant()
+                          ? "dequantized on the host at load (the pack's trunk is Q4G32; the card's "
+                            "trunk path is unchanged)"
+                          : "rode the card as the pack stores it"));
         {
             char buf[192];
             std::snprintf(buf, sizeof buf,
@@ -1979,8 +2610,7 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
                           "holds all %d, a miss streams one expert up on the serve stream)",
                           engine.resident_experts(), engine.total_experts(),
                           mib(engine.pool_bytes()).c_str(), engine.pool_slots(),
-                          mib(gpu::c3_gpu_routed_expert_bytes(cfg.hidden_size, cfg.moe_intermediate))
-                              .c_str(),
+                          mib(engine.expert_bytes()).c_str(),
                           engine.total_experts());
             log_line(buf);
         }
@@ -2017,7 +2647,9 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
     opts.extra_info.push_back("slots=" + std::to_string(a.slots));
     opts.extra_info.push_back(std::string("weights=") + (engine.loaded() ? "loaded" : "unloaded"));
     opts.extra_info.push_back(std::string("gpu=") +
-                              (engine.loaded() ? "cublas-bf16" : "none"));
+                              (engine.loaded() ? (engine.pack_mode() ? "cublas-bf16+q4g32-experts"
+                                                                     : "cublas-bf16")
+                                               : "none"));
 
     // One [c3] perf line per completed GEN, on stderr (the protocol's stdout stays the session's): the DONE's
     // decode rate beside the expert cache's window - the counters GpuEngine::step clears at the request's prefill.
@@ -2055,6 +2687,8 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
 int run_plan_only(const Args& a) {
     if (!a.model_dir.empty())
         log_line("note: --model-dir ignored by --plan-only (no weights are read)");
+    if (!a.pack_path.empty())
+        log_line("note: --pack ignored by --plan-only (no weights are read)");
     std::printf("%s\n", plan_line(a).c_str());
     std::fflush(stdout);
     return 0;
@@ -2139,6 +2773,24 @@ int main(int argc, char** argv) {
         die("the planner's constants disagree with the config's");
 
     if (a.plan_only) return run_plan_only(a);
+
+    // The pack serves on the card: the CPU references read a --model-dir checkpoint, not a
+    // .c3q pack, and a fallback there would strand the serve without a weight source.
+    if (!a.pack_path.empty()) {
+#if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
+        const std::string want_pack =
+            a.backend.empty() ? (kCompiledWithCuda ? "cuda" : "cpu") : a.backend;
+        if (want_pack != "cuda")
+            die("--pack serves on --backend cuda: the GPU engine runs the pack's Q4G32 experts; "
+                "--backend cpu runs the FP32 references over a --model-dir checkpoint");
+        if (a.cpu_fallback)
+            die("--pack and --cpu-fallback do not combine: a failed start would hand the serve "
+                "to the CPU references, which cannot read a .c3q pack");
+#else
+        die("--pack needs the GPU engine (cmake -DSTRATA_CASCADE3_CUDA=ON); this binary was "
+            "compiled without it");
+#endif
+    }
 
     // ---- --serve ----
 

@@ -57,6 +57,7 @@
 #include "../mamba2/c3_mamba2_ref.hpp"  // C3Mamba2Dims (the Mamba-2 tensor layout)
 #include "../attn/c3_attn_ref.hpp"      // C3AttnDims, the KV plane layout, BF16 helpers
 #include "../moe/c3_moe_ref.hpp"        // C3MoeDims (the MoE tensor layout)
+#include "../quant/c3_q4g32.hpp"        // the .c3q row format and the Q4G32 expert byte sizes
 
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,13 @@ namespace strata::cascade3::gpu {
 // structs carry every other width this engine needs).
 inline constexpr int kC3GpuVocab = 131072;
 
+// The routed expert set's storage dtype.  BF16 keeps the checkpoint's bits and the cuBLAS
+// expert GEMVs (the --model-dir serve).  Q4G32 keeps a .c3q pack's packed bytes verbatim in
+// the pinned store and the VRAM pool and runs the warp-per-row quant GEMV instead of cuBLAS
+// on the routed experts; the trunk stays BF16/FP32 either way (a pack that quantized the
+// trunk dequantizes it on the host at load, so the card's trunk path never changes).
+enum class C3GpuExpertDtype { BF16, Q4G32 };
+
 // ---- config ----
 
 // The runtime shape a C3GpuEngine is built for: the model's block order (one letter per
@@ -88,6 +96,7 @@ struct C3GpuConfig {
     int n_slots = 1;                     // parallel slots; each holds its own Mamba-2 state and KV planes
     int kv_capacity = 131072;            // tokens per slot (the config's context_length)
     std::vector<BlockKind> block_kinds;  // one per block, in dispatch order
+    C3GpuExpertDtype expert_dtype = C3GpuExpertDtype::BF16;  // the routed experts' storage (see the enum)
 
     // The real Cascade-3-30B-A3B shape: one slot, full context, DEFAULT_PATTERN parsed.
     static C3GpuConfig cascade3_default();
@@ -115,9 +124,29 @@ inline size_t c3_gpu_routed_expert_bytes(int hidden, int moe_intermediate) {
     return (size_t)2 * (size_t)hidden * (size_t)moe_intermediate * 2u;  // up + down, BF16
 }
 
+// One routed expert's Q4G32 bytes (the .c3q pack's storage): the up matrix
+// [moe_intermediate x hidden] rows of quant::c3_q4g32_row_bytes(hidden), then the down matrix
+// [hidden x moe_intermediate] rows of quant::c3_q4g32_row_bytes(moe_intermediate) - the same
+// up-then-down order the BF16 layout uses, so the pinned store and the VRAM pool keep one
+// contiguous expert per slot and only the stride changes.  The Cascade-3 shape is 5,612,544
+// bytes an expert, ~3.56x under the BF16 slot.  0 when a width fails c3_q4g32_cols_ok.
+inline size_t c3_gpu_routed_expert_bytes_q4g32(int hidden, int moe_intermediate) {
+    return static_cast<size_t>(quant::c3_q4g32_expert_bytes(hidden, moe_intermediate));
+}
+
+// One routed expert's bytes in the given storage dtype - the pool slot's stride and the
+// pinned store's per-expert stride.
+inline size_t c3_gpu_routed_expert_bytes_of(C3GpuExpertDtype dtype, int hidden,
+                                            int moe_intermediate) {
+    return dtype == C3GpuExpertDtype::Q4G32
+               ? c3_gpu_routed_expert_bytes_q4g32(hidden, moe_intermediate)
+               : c3_gpu_routed_expert_bytes(hidden, moe_intermediate);
+}
+
 // The pinned backing store's size for a whole expert set (what cudaHostAlloc must hold).
-inline size_t c3_gpu_pinned_expert_store_bytes(int total_experts, int hidden, int moe_intermediate) {
-    return (size_t)total_experts * c3_gpu_routed_expert_bytes(hidden, moe_intermediate);
+inline size_t c3_gpu_pinned_expert_store_bytes(int total_experts, int hidden, int moe_intermediate,
+                                               C3GpuExpertDtype dtype = C3GpuExpertDtype::BF16) {
+    return (size_t)total_experts * c3_gpu_routed_expert_bytes_of(dtype, hidden, moe_intermediate);
 }
 
 // ---- the LRU bookkeeping of the VRAM expert slot pool ----
@@ -395,6 +424,9 @@ public:
     const C3GpuExpertLru& expert_cache() const { return lru_; }
 
     size_t expert_bytes() const { return expert_bytes_; }
+    // One pool slot's up matrix in bytes; the down matrix starts here (BF16: mi*hidden*2,
+    // Q4G32: the packed up rows).  init() sizes it from the config's expert_dtype.
+    size_t expert_up_bytes() const { return expert_up_bytes_; }
     int expert_gid(int moe_idx, int expert_id) const {
         return c3_gpu_expert_gid(moe_idx, expert_id, kExpertsPerBlock());
     }
@@ -467,6 +499,7 @@ private:
     int resident_slots_ = 0;
     int argmax_blocks_ = 0;
     size_t expert_bytes_ = 0;
+    size_t expert_up_bytes_ = 0;
     size_t vram_bytes_ = 0;
     size_t pinned_bytes_ = 0;
     bool inited_ = false;

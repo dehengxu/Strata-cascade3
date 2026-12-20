@@ -258,6 +258,29 @@ inline float c3_q4g32_dot_row_fp32(const uint8_t* packed, const float* x, int co
     return acc;
 }
 
+// ---- one routed expert's packed bytes (the engine's slot layout) ----
+
+// The up projection's packed bytes: [moe_intermediate x hidden], one c3_q4g32_row_bytes(hidden)
+// row per moe_intermediate.  0 when a width fails c3_q4g32_cols_ok (the pack writer refuses
+// such a matrix too).
+inline uint64_t c3_q4g32_expert_up_bytes(int hidden, int moe_intermediate) {
+    if (!c3_q4g32_cols_ok(hidden) || !c3_q4g32_cols_ok(moe_intermediate)) return 0;
+    return static_cast<uint64_t>(moe_intermediate) * c3_q4g32_row_bytes(hidden);
+}
+
+// One routed expert's packed bytes, up then down: the up projection first ([moe_intermediate x
+// hidden] rows of row_bytes(hidden)), then the down projection ([hidden x moe_intermediate]
+// rows of row_bytes(moe_intermediate)).  The same up-then-down order the BF16 layout uses, so
+// the engine's pinned store and VRAM pool keep one contiguous expert per slot and only the
+// stride changes.  The Cascade-3 shape (2688 x 1856) is 2,806,272 + 2,806,272 = 5,612,544
+// bytes, ~5.35 MiB against the BF16 slot's 19,955,712 (~19.03 MiB); all 2944 fit in ~15.4 GiB
+// against BF16's ~54.7 GiB.  0 when a width fails c3_q4g32_cols_ok.
+inline uint64_t c3_q4g32_expert_bytes(int hidden, int moe_intermediate) {
+    if (!c3_q4g32_cols_ok(hidden) || !c3_q4g32_cols_ok(moe_intermediate)) return 0;
+    return c3_q4g32_expert_up_bytes(hidden, moe_intermediate) +
+           static_cast<uint64_t>(hidden) * c3_q4g32_row_bytes(moe_intermediate);
+}
+
 // ---- the .c3q container (see the header comment for the byte layout) ----
 
 inline constexpr char kC3Q4Magic[4] = {'C', '3', 'Q', '4'};

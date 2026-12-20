@@ -18,9 +18,12 @@
 //        c3_moe_route_topk_kernel (the biased top-6; the ids come back to the host - the
 //        step's one sync per MoE block - to drive the expert cache), then per expert: an
 //        async H2D copy when the expert is not resident (the LRU pool slot it lands in is
-//        reused; experts are immutable so nothing is written back), cuBLAS up, the
-//        existing c3_moe_squ_relu kernel, cuBLAS down into the expert's row of the
-//        combine buffer; the shared expert the same way into its own buffer; the combine
+//        reused; experts are immutable so nothing is written back), then the up/down pair -
+//        cuBLAS GEMVs on the checkpoint's BF16 bytes (expert_dtype BF16), or the Q4G32
+//        warp-per-row GEMV straight over the pack's packed bytes with the FP32 inputs
+//        (expert_dtype Q4G32, no dequant scratch) - with the existing c3_moe_squ_relu
+//        kernel between them, and the down into the expert's row of the combine buffer; the
+//        shared expert the same way into its own buffer, always BF16/cuBLAS; the combine
 //        kernel sums the six rows in selection order and adds the shared output last;
 //   2. the final norm_f, cuBLAS lm_head ([131072 x 2688]) and the two-kernel argmax;
 //      the token id comes back through the pinned stage and the stream is synchronized.
@@ -35,17 +38,19 @@
 // tolerance; the sibling kernels keep their own contracts (c3_mamba2_decode_device's
 // step is bitwise against the CPU on sm_120 where the reduction order matches).
 //
-// Inclusion shape: the three sibling kernel headers are included under their
-// implementation macros (exactly the shape their own .cu files use), so the definitions
-// - their kernels and host launchers, and this engine - all live in this one TU and the
-// library links nothing but cudart and cublas.  A binary links this library OR the three
-// sibling c3_<name>_cuda libraries, never both.
+// Inclusion shape: the three sibling kernel headers and the Q4G32 GEMV header are included
+// under their implementation macros (exactly the shape their own .cu files use), so the
+// definitions - their kernels and host launchers, and this engine - all live in this one TU
+// and the library links nothing but cudart and cublas.  A binary links this library OR any
+// sibling c3_<name>_cuda library, never both.
 #define C3_MAMBA2_CUDA_IMPLEMENTATION
 #include "../mamba2/c3_mamba2_cuda.cuh"
 #define C3_ATTN_CUDA_IMPLEMENTATION
 #include "../attn/c3_attn_cuda.cuh"
 #define C3_MOE_CUDA_IMPLEMENTATION
 #include "../moe/c3_moe_cuda.cuh"
+#define C3_Q4G32_CUDA_IMPLEMENTATION
+#include "../quant/c3_q4g32_cuda.cuh"
 
 #include "c3_gpu_engine.hpp"
 
@@ -370,7 +375,15 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
         else ++n_moe_;
     }
     total_experts_ = n_moe_ * kExpertsPerBlock();
-    expert_bytes_ = c3_gpu_routed_expert_bytes(C3AttnDims::kDModel, C3MoeDims::kMoeIntermediate);
+    expert_bytes_ = c3_gpu_routed_expert_bytes_of(cfg_.expert_dtype, C3AttnDims::kDModel,
+                                                  C3MoeDims::kMoeIntermediate);
+    // One slot's up matrix in bytes; the down matrix starts here in the slot (BF16:
+    // moe_intermediate * d_model * 2, Q4G32: the packed up rows).
+    expert_up_bytes_ = cfg_.expert_dtype == C3GpuExpertDtype::Q4G32
+                           ? static_cast<size_t>(quant::c3_q4g32_expert_up_bytes(
+                                 C3AttnDims::kDModel, C3MoeDims::kMoeIntermediate))
+                           : static_cast<size_t>(C3AttnDims::kDModel) *
+                                 static_cast<size_t>(C3MoeDims::kMoeIntermediate) * 2u;
     resident_slots_ = resident_expert_slots;
     const int argmax_grid = (kC3GpuVocab + 255) / 256;
     argmax_blocks_ = argmax_grid < kC3GpuMaxArgmaxBlocks ? argmax_grid : kC3GpuMaxArgmaxBlocks;
@@ -443,8 +456,8 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     }
     pinned_bytes_ += sizeof(int) * (size_t)(E::kTopK + 1);
     if (total_experts_ > 0) {
-        const size_t store_bytes =
-            c3_gpu_pinned_expert_store_bytes(total_experts_, A::kDModel, E::kMoeIntermediate);
+        const size_t store_bytes = c3_gpu_pinned_expert_store_bytes(
+            total_experts_, A::kDModel, E::kMoeIntermediate, cfg_.expert_dtype);
         const cudaError_t store_rc = cudaHostAlloc((void**)&h_expert_store_, store_bytes,
                                                    cudaHostAllocDefault);
         if (store_rc != cudaSuccess) {
@@ -536,6 +549,7 @@ void C3GpuEngine::destroy() {
     resident_slots_ = 0;
     argmax_blocks_ = 0;
     expert_bytes_ = 0;
+    expert_up_bytes_ = 0;
     kv_pos_.clear();
     weights_ = C3GpuTrunkDeviceWeights{};
     lru_.reset(0, 0);
@@ -703,18 +717,33 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
                                                       h_expert_store_ + (size_t)gid * expert_bytes_,
                                                       expert_bytes_, cudaMemcpyHostToDevice, stream));
                 }
-                const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(slot_base);
-                const __nv_bfloat16* down = reinterpret_cast<const __nv_bfloat16*>(
-                    slot_base + (size_t)E::kMoeIntermediate * (size_t)d_model * 2u);
-                C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(
-                    up, d_x_bf16_, d_moe_h_, E::kMoeIntermediate, d_model, stream)));
-                C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
-                C3_GPU_CUDA_CHECK(
-                    c3_gpu_launch_f32_to_bf16(d_moe_h_, d_moe_h_bf16_, E::kMoeIntermediate, stream));
-                C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                    blas_.gemv_bf16(down, d_moe_h_bf16_,
-                                    d_moe_obuf_ + (size_t)k * (size_t)d_model, d_model,
-                                    E::kMoeIntermediate, stream)));
+                if (cfg_.expert_dtype == C3GpuExpertDtype::Q4G32) {
+                    // The pack's Q4G32 bytes run through the warp-per-row quant GEMV: the
+                    // packed rows are the only weight traffic (no dequant scratch, no cuBLAS),
+                    // and the FP32 vectors go straight in - no BF16 staging for the routed
+                    // path.  The slot splits at the up matrix's bytes, the same up-then-down
+                    // order the pinned store holds.
+                    C3_GPU_CUDA_CHECK(c3_q4g32_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                                                         E::kMoeIntermediate, stream));
+                    C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                    C3_GPU_CUDA_CHECK(c3_q4g32_cuda_gemv(
+                        slot_base + expert_up_bytes_, d_moe_h_,
+                        d_moe_obuf_ + (size_t)k * (size_t)d_model, E::kMoeIntermediate, d_model,
+                        stream));
+                } else {
+                    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(slot_base);
+                    const __nv_bfloat16* down = reinterpret_cast<const __nv_bfloat16*>(
+                        slot_base + (size_t)E::kMoeIntermediate * (size_t)d_model * 2u);
+                    C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(
+                        up, d_x_bf16_, d_moe_h_, E::kMoeIntermediate, d_model, stream)));
+                    C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                    C3_GPU_CUDA_CHECK(
+                        c3_gpu_launch_f32_to_bf16(d_moe_h_, d_moe_h_bf16_, E::kMoeIntermediate, stream));
+                    C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
+                        blas_.gemv_bf16(down, d_moe_h_bf16_,
+                                        d_moe_obuf_ + (size_t)k * (size_t)d_model, d_model,
+                                        E::kMoeIntermediate, stream)));
+                }
             }
             // The shared expert: always on, no routing weight.
             C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(

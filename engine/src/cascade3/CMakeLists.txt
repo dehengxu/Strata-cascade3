@@ -67,9 +67,10 @@ add_subdirectory(runtime)
 # The GPU execution engine's directory (gpu/), under the same flag that opts the binary into the CUDA kernels:
 # c3_gpu_engine.{hpp,cu} is the whole-trunk decode-step engine (its CPU unit test c3_gpu_lru_test folds in beside
 # the other subdirs' tests - no target name collides).  With the engine library on the tree the binary links it
-# INSTEAD of the three c3_<name>_cuda kernel libraries below, never both: c3_gpu_engine.cu compiles the three
-# sibling kernel headers itself (the same single-TU shape their own .cu files use), so the kernel definitions
-# would collide.  The engine build that enabled CUDA without this flag keeps the three-library link.
+# INSTEAD of the c3_<name>_cuda kernel libraries below (the three sibling kernels and the quant/ Q4G32 GEMV),
+# never both: c3_gpu_engine.cu compiles the sibling kernel headers and the Q4G32 GEMV header itself (the same
+# single-TU shape their own .cu files use), so the kernel definitions would collide.  The engine build that
+# enabled CUDA without this flag keeps the three-library link.
 if(STRATA_CASCADE3_CUDA)
   add_subdirectory(gpu)
 endif()
