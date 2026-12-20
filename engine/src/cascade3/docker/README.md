@@ -9,13 +9,15 @@ secrets: the model directory is mounted read-only at `/models`.
 ## What gets built
 
 - The Cascade-3 CPU tree: the config layer, the memory plan, the 52-block trunk, the
-  safetensors shard reader (`loader/`) and the serve line protocol (`serve/`) — ten
-  `c3_*_test` binaries in `/opt/cascade3/bin/`.
-- The three CUDA kernels (`mamba2`, `attn`, `moe`), compiled standalone for the GPU family
-  the `CUDA_ARCHS` build-arg names (default `120` = sm_120, Blackwell; the three kernels
-  were compile-checked for sm_120 on this base image). They land in `/opt/cascade3/lib/` as
-  the static archives the `strata-cascade3` server binary will link against; that binary
-  arrives with its own tickets.
+  safetensors shard reader (`loader/`) and the serve line protocol (`serve/`) — eleven
+  `c3_*_test` binaries in `/opt/cascade3/bin/` (the gpu/ directory's LRU test rides along).
+- The GPU side, compiled standalone for the GPU family the `CUDA_ARCHS` build-arg names
+  (default `120` = sm_120, Blackwell; compile-checked for sm_120 on this base image): the
+  BF16/cuBLAS execution engine in `gpu/` — which is what the `strata-cascade3` server binary
+  links, with its `c3_gpu_bridge.cu` facade — plus the three sibling kernel libraries
+  (`mamba2`, `attn`, `moe`), which are the sibling dirs' own compile checks (the binary never
+  links them beside the engine: the kernel definitions would collide). They land in
+  `/opt/cascade3/lib/`; the engine binary arrives in `/opt/cascade3/bin/`.
 
 `loader/` and `serve/` build as their own standalone trees, the way their `CMakeLists.txt`
 are written (folding them into the top-level tree is a separate ticket). No file outside
@@ -99,7 +101,24 @@ Nothing under it is copied into any layer, and no secret ever goes into one.
 ## Layout in the image
 
 ```text
-/opt/cascade3/bin/   the ten c3_*_test binaries
-/opt/cascade3/lib/   libc3_mamba2_cuda.a, libc3_attn_cuda.a, libc3_moe_cuda.a (sm_120)
+/opt/cascade3/bin/   the eleven c3_*_test binaries + the strata-cascade3 engine binary
+/opt/cascade3/lib/   libc3_gpu_engine.a (what the binary links), libc3_mamba2_cuda.a,
+                     libc3_attn_cuda.a, libc3_moe_cuda.a (sm_120 compile checks)
 /models/             empty mount point for the weights
 ```
+
+## Serving on the GPU
+
+The binary in the image serves `--backend cuda` (the default) on the card: with a model
+mounted, it loads the BF16 trunk to the device, pins all 2944 routed experts in host RAM
+(about 54.7 GiB — size the host accordingly), computes the VRAM expert pool from the free
+VRAM and serves greedy (argmax) generations:
+
+```sh
+podman run -i --rm --device nvidia.com/gpu=all \
+  --mount type=bind,src=/data/models/cascade3-30b,target=/models,readonly \
+  strata-cascade3:latest /opt/cascade3/bin/strata-cascade3 --serve --model-dir /models
+```
+
+A host with less RAM, or a smaller VRAM expert pool: `--vram-experts-mb N`; a failed GPU
+start that should fall back to the CPU references instead of exiting: `--cpu-fallback`.

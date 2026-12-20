@@ -32,7 +32,7 @@ endif()
 # The engine binary's two switches (cache entries, so -D wins over these defaults and the engine build's
 # own values stand, the way STRATA_BUILD_TESTS's do).
 option(STRATA_CASCADE3_MAIN "build the strata-cascade3 engine binary (c3_main.cpp)" ON)
-option(STRATA_CASCADE3_CUDA "link the mamba2/attn/moe CUDA kernels into strata-cascade3; needs a CUDAToolkit (configure fails without one)" OFF)
+option(STRATA_CASCADE3_CUDA "link the GPU side into strata-cascade3: the gpu/ engine library (c3_gpu_engine) and, in its absence, the mamba2/attn/moe CUDA kernels; needs a CUDAToolkit (configure fails without one)" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,16 @@ add_subdirectory(weights)
 add_subdirectory(plan)
 add_subdirectory(runtime)
 
+# The GPU execution engine's directory (gpu/), under the same flag that opts the binary into the CUDA kernels:
+# c3_gpu_engine.{hpp,cu} is the whole-trunk decode-step engine (its CPU unit test c3_gpu_lru_test folds in beside
+# the other subdirs' tests - no target name collides).  With the engine library on the tree the binary links it
+# INSTEAD of the three c3_<name>_cuda kernel libraries below, never both: c3_gpu_engine.cu compiles the three
+# sibling kernel headers itself (the same single-TU shape their own .cu files use), so the kernel definitions
+# would collide.  The engine build that enabled CUDA without this flag keeps the three-library link.
+if(STRATA_CASCADE3_CUDA)
+  add_subdirectory(gpu)
+endif()
+
 # The end-to-end test: the real config, the real 16 GB plan (the [c3] PLAN line), the full 52-block trunk,
 # greedy generation over four steps, slot-indexed state isolation.  CPU only, like everything in this tree.
 add_executable(c3_e2e_test c3_e2e_test.cpp)
@@ -83,10 +93,13 @@ target_compile_options(c3_parity_check PRIVATE
 # The engine binary: --plan-only and --serve over the merged tree (see the header of c3_main.cpp for
 # the CLI, the backends and the protocol).  An optional target like the engine build's other switches:
 # STRATA_CASCADE3_MAIN=ON here is the standalone default, and inside the engine build the engine's own
-# value stands.  Registers no ctest entry, so the eight tests above stay untouched.  With the CUDA
+# value stands.  Registers no ctest entry, so the tests above stay untouched.  With the CUDA
 # language enabled (STRATA_CASCADE3_CUDA=ON above, or the engine build's own choice) the binary links
-# the three kernel libraries the subdirs built; CUDA::cudart_static keeps the binary runnable on
-# machines with no CUDA runtime installed, which the cpu fallback depends on.
+# the GPU side: the c3_gpu_engine engine library when the gpu/ subdir folded in above (the bridge TU
+# c3_gpu_bridge.cu compiles into the binary - it is the C++-linkable facade over the nvcc-only engine
+# class), and the three kernel libraries otherwise (a build that enabled CUDA without the flag, the
+# probe-only backend).  CUDA::cudart_static keeps the binary runnable on machines with no CUDA runtime
+# installed, which the cpu fallback depends on; CUDA::cublas is the engine's BF16 GEMV path.
 if(STRATA_CASCADE3_MAIN)
   add_executable(strata-cascade3 c3_main.cpp)
   target_include_directories(strata-cascade3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -95,9 +108,17 @@ if(STRATA_CASCADE3_MAIN)
       $<$<CXX_COMPILER_ID:MSVC>:/W4>)
   get_property(_c3_main_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
   if("CUDA" IN_LIST _c3_main_languages)
-    target_link_libraries(strata-cascade3 PRIVATE
-        c3_mamba2_cuda c3_attn_cuda c3_moe_cuda CUDA::cudart_static)
-    target_compile_definitions(strata-cascade3 PRIVATE C3_MAIN_WITH_CUDA=1)
+    if(TARGET c3_gpu_engine)
+      target_sources(strata-cascade3 PRIVATE c3_gpu_bridge.cu)
+      target_link_libraries(strata-cascade3 PRIVATE
+          c3_gpu_engine CUDA::cudart_static CUDA::cublas)
+      target_compile_definitions(strata-cascade3 PRIVATE
+          C3_MAIN_WITH_CUDA=1 STRATA_CASCADE3_HAS_GPU_ENGINE=1)
+    else()
+      target_link_libraries(strata-cascade3 PRIVATE
+          c3_mamba2_cuda c3_attn_cuda c3_moe_cuda CUDA::cudart_static)
+      target_compile_definitions(strata-cascade3 PRIVATE C3_MAIN_WITH_CUDA=1)
+    endif()
   endif()
   unset(_c3_main_languages)
 endif()
