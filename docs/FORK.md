@@ -3,6 +3,8 @@
 This fork is upstream Strata plus a small set of additions. It publishes its own releases on kingdonb/Strata: a signed
 update feed, the one-line installers and the Terminal (Control) packages, tagged `-mbp.rtx.N`; every engine is upstream's
 (from v0.2.23; earlier releases carried the fork's own Inkling engine for Linux CUDA 13, see "Releasing from the fork").
+A second train, tagged `-wolf.N`, is built and signed by a workflow when its tag is pushed, and its Terminal offers only
+models of Western origin: [WOLF.md](WOLF.md).
 
 - Base: upstream **v0.2.35**, merged on 2026-12-19 (5 files in conflict: `AGENTS.md`, `app/host/server/index.mjs`, where
   the fork's tool approval sits beside upstream's NemoChonk effort mapping; `terminal/serve/server.py`, where the fork's remote
@@ -70,6 +72,7 @@ difference.
 | A frozen engine is ended on the `--batch` path too (every Inkling request takes it, even at `--parallel 1`): the reader, a slot and the drain after a disconnect call the stall check, so a silent engine with no CPU, I/O or GPU work is ended after `ENGINE_STALL_S` (90 s) instead of never | `terminal/serve/server.py` (`_control`, the slot reader in `generate_batched`, `_drain_control`), four tests in `terminal/serve/test_server.py` (`SilentEngine`) |
 | `--engine remote` front-end delegation for the serve API: a stateless front-end (`strata serve --engine remote --engine-url ...`) serves the web UI, the MCP hub, the Host guard and the metrics while a resident Strata server generates; usage is accounted from the upstream, client disconnects cancel the upstream request, an unreachable upstream answers honestly (degraded health, 503 on generation and proxies, `strata:engine_up 0`), never a mock fallback | `terminal/serve/remote.py` (new), `terminal/serve/server.py` (delegation branches, `--engine-url` / `--engine-api-key` / `"remote_url"`, honesty surfaces), `terminal/serve/prometheus.py` (`strata:engine_up`), `terminal/strata_cli/cli.py` (`strata serve` flags, the key only via `STRATA_ENGINE_API_KEY`), `terminal/serve/test_remote.py` (29 tests), [DETAILS.md](DETAILS.md#a-front-end-without-an-engine---engine-remote) |
 | Run configs that hold a key stay owner-only. A run config can hold the server's API key and, in this fork, MCP servers whose `headers` or `env` carry a key. Setup rewrote it through a fresh temporary file, so after an update it was world-readable (0664 on Ubuntu) even when it had been 0600, and so was its `.bak` (seen on chudmax, 2026-12-08). Now a config with a key is written 0600, any other rewrite keeps the file's mode, and a `.bak` keeps the config's mode. `strata launch`'s own configs were already 0600. The fork owns this because it is the fork that tells people to put MCP keys in run configs ([MCP_NEW_MODEL.md](MCP_NEW_MODEL.md)) | `terminal/strata_control/private_config.py`, its calls in `terminal/setup.py` (`write_config`, the `.bak` copy, `migrate_run_configs`) and `terminal/strata_cli/launch/adopt.py` (`write`), `terminal/tests/terminal/test_fork_private_run_configs.py` |
+| The Wolf release train: a release per tag `vX-wolf.N`, signed in the workflow, whose Terminal lists, downloads and starts only Inkling-2-Mini and NemoChonk. Nothing changes in a source checkout or in an mbp.rtx build: the train's policy is written into the build's checkout by `bake --train wolf` | `tools/fork/trains/` (`wolf.json`, `wolf.policy.json`), `terminal/strata_control/train_policy.py`, `tools/fork/fork_release.py` (`--train`, `tag`, `plan`, `audit`, `notes`), `.github/workflows/fork-wolf-release.yml`, `terminal/tests/terminal/test_fork_train_policy.py`, `test_fork_wolf_release.py`, `test_fork_wolf_e2e.py`; documented in [WOLF.md](WOLF.md) |
 
 ## Syncing with upstream
 
@@ -106,6 +109,11 @@ After a merge:
    `cmake --build build-metal --target strata`) and the Qwen3.6 tests (`q36_compile_test`, `q36_chunk_parity`,
    `prefix_plan_test`, `moe_sim`).
 3. Run the Qwen3.6 gates on the Mac with the model loaded. The commands are in [QWEN36_METAL.md](QWEN36_METAL.md).
+4. Check the Wolf train ([WOLF.md](WOLF.md#after-an-upstream-sync)). Run its three test files
+   (`test_fork_train_policy.py`, `test_fork_wolf_release.py`, `test_fork_wolf_e2e.py`): they bake a scratch copy and run
+   the policy's self-test in it, with no network. Rule on each new model family and on each new file in
+   `terminal/data` (a family is not offered, and a data file stops the Wolf bake, until somebody does). Then push a
+   `wolf-release/...` branch for a rehearsal before the next Wolf tag.
 
 Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30`, `v0.2.33`, `v0.2.34`, `v0.2.35` so far) to the fork, not every upstream tag.
 
@@ -193,6 +201,10 @@ The steps of a release `vX-mbp.rtx.N`:
 The desktop app is not part of a fork release yet: it would need a Tauri updater key and its own addresses
 (`app/desktop/src-tauri/tauri.conf.json`, `app/host/server/updates.mjs`).
 
+The steps above are the mbp.rtx train's. The Wolf train has none of them: pushing a tag `vX-wolf.N` builds, signs and
+publishes it ([WOLF.md](WOLF.md#making-a-release)). It has its own key, its own address (the rolling release `wolf`,
+never "latest") and its own feed channel, so neither train's machines accept the other's feed.
+
 ### The two machines a fork release is for (owner, 2026-11-14)
 
 | Machine | What it runs | What a release needs for it |
@@ -218,6 +230,11 @@ The desktop app is not part of a fork release yet: it would need a Tauri updater
   with `strata update` as usual
   (v0.2.16-mbp.rtx.1 did: Control 0.1.62 and engine 0.1.62 are both newer than 0.1.61).
 
+- A Wolf release is tagged `vX-wolf.N`, N from 1 to 499, and its feed sequence is upstream's × 1000 + 500 + N. The
+  mbp.rtx train uses upstream's × 1000 + N. The two do not share a number as long as an mbp.rtx N stays below 500 on
+  one upstream base; the tool does not enforce that limit. The tag `wolf` itself is not a release number: it is the
+  fixed tag of the rolling release that Wolf installers read.
+
 ## Owner decisions on record
 
 - 2026-11-14: nothing from this fork is offered upstream. It lives in the kingdonb tree only. Upstream chose not to
@@ -236,6 +253,14 @@ The desktop app is not part of a fork release yet: it would need a Tauri updater
   fixes, version `0.1.65.1`: newer than upstream's 0.1.65, so `strata update` installs it beside the old one. This
   departs from "versions are upstream's, unmodified" for that one package; the reason is that a package with
   upstream's number would never reach a machine that has upstream's.
+- 2026-12-19: the Wolf train. A release for every tag `vX-wolf.N`, built and signed by a workflow with nobody at a
+  keyboard; whoever may push such a tag may release. Its key is a separate key kept as a GitHub environment secret.
+  This departs from "the signing keys are made and kept on the owner's Mac" for that one key; the mbp.rtx key stays
+  where it was. A Wolf Terminal offers only weights of Western origin. The rule is "no bilateral coordination":
+  weights from a Chinese entity are out, and so is anything anyone built from them (a quantization, a fine-tune, an
+  adapter). A Western party's own work stays in even when that party also repackages a Chinese model. Ornith is out
+  (derived from Qwen); Inkling's DFlash 2 drafter is in (Inco AI, a United States company, trained it for Inkling).
+  The list is in [WOLF.md](WOLF.md).
 - 2026-10-25: a small bugfix rides along with the story that touches it; there is no separate patch release per fix.
   Each concern still gets its own commit and a line in the pull request, and the review of a mixed pull request lands
   as a docs file in the same branch (see [PR24_REVIEW.md](PR24_REVIEW.md)).

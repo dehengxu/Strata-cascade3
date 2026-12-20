@@ -1,0 +1,677 @@
+# The Wolf release train of the fork (kingdonb/Strata): a release is built, signed and published by this workflow, with
+# nobody at a keyboard, when a tag v<upstream version>-wolf.<N> is pushed (for example v0.2.35-wolf.1).
+# The train is named after the Wolf Amendment. What it offers is data: tools/fork/trains/wolf.json (how the release is
+# built, what its feed may name) and tools/fork/trains/wolf.policy.json (what its Terminal may offer and fetch).
+# tools/fork/fork_release.py reads both; this file only runs its commands and upstream's packaging tools.
+#
+# The other train (tags vX-mbp.rtx.N, fork-release-build.yml, signed by the owner on their own machine) is not touched
+# by anything here.
+#
+# What a run does:
+#   plan      reads the tag and decides: a pushed tag is a release, anything else is a rehearsal. A release stops here
+#             when the tagged commit is not on main, or when the train's public key file is not in the tree.
+#   tests     runs the fork's own tests of the train in a checkout that is not baked. No key, no secret.
+#   control   builds the Terminal (Control) package per system, from a checkout baked for the train. No key, no secret.
+#   publish   a release only: takes upstream's engine entries, signs the feed, checks it, publishes it.
+#   rehearse  a rehearsal only: the same steps with a throwaway key, and the result is kept as an artifact, not published.
+#             It runs none of the steps that talk to GitHub's releases: the first release is their first run on GitHub.
+#
+# Why the signing key is in an environment: the secret WOLF_FEED_KEY lives in the environment "wolf-release", and only
+# the publish job of this file names that environment. This holds only while the environment is limited to the tags
+# v*-wolf.* in the repository's settings and the secret is an environment secret, not a repository secret: without
+# that rule any workflow file on any branch can name the environment. Nothing in this repository can check that
+# setting: it is the owner's one-time setup (docs/WOLF.md).
+#
+# Who can start it: whoever can push a tag v*-wolf.* to this repository starts a release. That person can also change
+# this file in the tagged commit, so the right to push such tags is the right to use the key. A push to a branch
+# wolf-release/** or a run by hand is a rehearsal: this file gives it no environment and no secret, and the
+# environment's tag rule is what keeps a changed copy of this file on a branch away from the key.
+#
+# What never happens here:
+#   - a Wolf release is never marked "latest": the mbp.rtx train's installers and `strata update` read the
+#     repository's latest release, and its machines do not trust the Wolf key;
+#   - the mbp.rtx key is never used and never trusted: a Wolf Terminal trusts upstream's key and the Wolf key;
+#   - nothing is published from a rehearsal, and nothing is published before the audit has passed.
+#
+# Every action is pinned to a full commit id, with its version beside it: a tag can be moved, and the publish job holds
+# the key and a token that may write.
+name: Fork Wolf release
+
+on:
+  push:
+    tags: ['v*-wolf.*']
+    branches: ['wolf-release/**']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "rehearse as this tag. It must end in -wolf.0: v<this tree's version>-wolf.0 (empty: that tag). A rehearsal is always N = 0, and the plan refuses another N. A run by hand never publishes."
+        required: false
+        default: ''
+        type: string
+      mac:
+        description: "also build the macOS Control package in this rehearsal (GitHub's macos-15; a release always builds it)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Releases run one at a time, and a release that has started is never cut short: the rolling release is one shared
+# place. GitHub keeps one waiting run per group, so a third release pushed while one runs and one waits cancels the
+# waiting one, and its tag is then left with no release. Push one Wolf tag at a time and wait for its run to end.
+# A rehearsal publishes nothing, so it has a group of its own per branch: in the releases' group it could push a
+# waiting release out of the queue.
+concurrency:
+  group: fork-wolf-release-${{ (github.event_name == 'push' && github.ref_type == 'tag') && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      n: ${{ steps.plan.outputs.n }}
+      rolling_tag: ${{ steps.plan.outputs.rolling_tag }}
+      rolling_url: ${{ steps.plan.outputs.rolling_url }}
+      public_key: ${{ steps.plan.outputs.public_key }}
+      control_matrix: ${{ steps.plan.outputs.control_matrix }}
+    steps:
+      # A release takes the whole history, because a step below asks whether the tagged commit is on main. A rehearsal
+      # takes one commit. The expression reads "not a pushed tag: 1, otherwise 0" on purpose: 0 counts as false in an
+      # expression, so `a pushed tag && 0 || 1` would give 1 every time.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') && 1 || 0 }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+      # The names GitHub gives (the tag, the inputs) reach the shell as environment values only, never as script text.
+      # The command stops when the tag is not a Wolf tag, when N is out of range, when the tag's upstream version is
+      # not this tree's (a tag on a commit that does not have that upstream release merged), when a rehearsal names
+      # another N than 0, or when a release finds no public key file of the train in the tree.
+      - name: Read the tag and decide what this run does
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MAC: ${{ inputs.mac }}
+        run: |
+          python tools/fork/fork_release.py plan --train wolf --tree . --event "$EVENT" --ref-type "$REF_TYPE" --ref-name "$REF_NAME" \
+            --repository "$REPOSITORY" --input-tag "$INPUT_TAG" --input-mac "$INPUT_MAC" > "$RUNNER_TEMP/plan.txt"
+          cat "$RUNNER_TEMP/plan.txt"
+          cat "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+      # A release is built from a commit of main. A tag on a work branch, or on a commit that was pushed only as the
+      # tag, stops here, before a runner is started for the build. The commit is read from the checkout. When the
+      # checkout has no origin/main the answer is unknown, and that stops the release too.
+      - name: The tagged commit is on main
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          if ! git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' > /dev/null; then
+            echo "::error::This checkout has no origin/main, so nobody can say whether the tagged commit $commit is on main. Nothing is built."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::The tagged commit $commit is not on main. A Wolf release is built from a commit of main: merge it, then push the next tag. Nothing is built."
+            exit 1
+          fi
+          echo "the tagged commit $commit is on main"
+      # A rehearsal signs with a key made here and thrown away with the run. The real public key may not exist yet, and
+      # this file gives a rehearsal no environment and no secret (the environment's tag rule is what keeps a changed
+      # copy away from the key). The Control packages of the rehearsal trust upstream's key and this key, so the
+      # rehearsal can check that a packed Terminal accepts the feed. No published Terminal ever trusts it. Its secret
+      # half crosses to the rehearse job as an artifact, so it is public for a day: a rehearsal's packages are never
+      # installed and never uploaded to a release.
+      - name: A throwaway key pair for a rehearsal
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        run: |
+          python tools/packaging/feed_tool.py keygen --out "$RUNNER_TEMP/rehearsal-key"
+          mkdir -p "$RUNNER_TEMP/rehearsal-pub"
+          cp "$RUNNER_TEMP/rehearsal-key/feed-key.pub.json" "$RUNNER_TEMP/rehearsal-pub/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        with:
+          name: wolf-rehearsal-pub
+          path: ${{ runner.temp }}/rehearsal-pub
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        with:
+          name: wolf-rehearsal-key
+          path: ${{ runner.temp }}/rehearsal-key
+          if-no-files-found: error
+          retention-days: 1
+
+  tests:
+    # The self-test in the build job is one gate; these files are the other. They need a checkout that is NOT baked
+    # (they bake copies of their own and skip in a baked one), so they have a job to themselves. The job installs
+    # packages from PyPI, at the versions the two requirements files name. So it holds no secret, hands nothing to
+    # another job, and says only pass or fail. A release waits for it; a rehearsal goes on beside it, so that one
+    # rehearsal shows both results.
+    name: The train's own tests
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Python packages for the tests
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
+      - name: The fork's tests of the train, in a checkout that is not baked
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONUTF8: '1'
+        run: |
+          python -m pytest -q -p no:cacheprovider terminal/tests/terminal/test_fork_train_policy.py \
+            terminal/tests/terminal/test_fork_wolf_e2e.py terminal/tests/terminal/test_fork_wolf_release.py
+
+  control:
+    name: Control / ${{ matrix.platform }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        # The rows come from the plan (tools/fork/trains/wolf.json "control"): ubuntu-24.04 for linux-x86_64 always, and
+        # macos-15 for macos-arm64 only for a release or when a run by hand asks for it. A rehearsal from a branch push
+        # starts no Mac runner at all: the fork uses GitHub's Mac runners sparingly (docs/MAC_RUNNER.md).
+        include: ${{ fromJSON(needs.plan.outputs.control_matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # The host Python only runs the build scripts; the package bundles its own runtime (package_terminal.py).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: The rehearsal's public key
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: wolf-rehearsal-pub
+          path: ${{ runner.temp }}/rehearsal-pub
+      # The bake writes the train into this checkout: the rolling release address, the Wolf public key beside upstream's,
+      # the feed channel, the policy file and its hooks, and the package data. A release takes the key file the train
+      # names. The plan job has already stopped a release that has no such file; the bake stops again here with the
+      # steps to make it.
+      - name: Bake the Wolf train
+        env:
+          RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        run: |
+          if [ "$RELEASE" = true ]; then
+            python tools/fork/fork_release.py bake . --train wolf
+          else
+            python tools/fork/fork_release.py bake . --train wolf --pub "$RUNNER_TEMP/rehearsal-pub/feed-key.pub.json"
+          fi
+      # The release gate of the policy: in the baked checkout the policy named wolf is active, every hook is in place and
+      # works, and nothing but the train's families is offered or fetched.
+      # It runs on the host Python with nothing installed (the module and what it loads use the standard library only),
+      # and writes no bytecode into the checkout that is packed next.
+      - name: The train policy's self-test
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          cd terminal
+          python -m strata_control.train_policy --selftest --expect wolf
+      # The commit is read from the checkout, here and wherever a step names it: one source for the Terminal's COMMIT
+      # file, the notes and the rolling release.
+      - name: Build the Terminal
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          python tools/packaging/package_terminal.py --out "$RUNNER_TEMP/terminal" --target ${{ matrix.target }} --commit "$commit"
+      - name: Smoke test the archive
+        run: python tools/packaging/smoke_terminal.py "$RUNNER_TEMP"/terminal/strata-terminal-*.tar.gz
+      # The last lines are the gate once more, where it counts: the Control archive that was just packed (the file the
+      # feed will list) is unpacked into a folder of its own, and the self-test runs inside it. A hooked file that
+      # packaging left out or took without its line fails here. The archive holds the Terminal's files at its top
+      # (feed_tool.py pack-control packs the folder package_terminal.py made, which has the layout of terminal/).
+      # The folder that was packed is not touched by it.
+      - name: Pack it as the feed's Control package
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          version=$(python -c "import sys; sys.path.insert(0, 'tools/packaging'); import package_terminal as p; print(p._source_version())")
+          mkdir -p "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/release/control" "$RUNNER_TEMP/gate"
+          tar -xzf "$RUNNER_TEMP"/terminal/strata-terminal-*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          python tools/packaging/feed_tool.py pack-control "$RUNNER_TEMP"/unpacked/strata-terminal-* --version "$version" \
+            --platform ${{ matrix.platform }} --out "$RUNNER_TEMP/release/control" --url-prefix=
+          cp tools/packaging/install.sh tools/packaging/install.ps1 "$RUNNER_TEMP/release/"
+          ls -l "$RUNNER_TEMP/release/control"
+          cat "$RUNNER_TEMP"/release/control/*.entry.json
+          tar -xzf "$RUNNER_TEMP"/release/control/strata-control-*.tar.gz -C "$RUNNER_TEMP/gate"
+          cd "$RUNNER_TEMP/gate"
+          python -m strata_control.train_policy --selftest --expect wolf
+      # A rehearsal's packages trust a key whose secret half is public, so they carry another name and go after a day.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 'wolf-control-' || 'wolf-rehearsal-control-' }}${{ matrix.platform }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 30 || 1 }}
+
+  publish:
+    name: Sign and publish
+    needs: [plan, tests, control]
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: wolf-release
+    permissions:
+      contents: write
+    steps:
+      # A fresh checkout that is NOT baked: carry checks upstream's feed against upstream's key alone.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: The Control packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: wolf-control-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/build
+      # A public download: no token is sent to upstream's repository.
+      - name: Upstream's signed feed for the base release
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/up"
+          for name in strata-feed.json strata-feed.json.sig; do
+            curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 -o "$RUNNER_TEMP/up/$name" \
+              "https://github.com/Niko1221/Strata/releases/download/$UPSTREAM_TAG/$name"
+          done
+      # Only the engines of the train's shapes, where upstream published them. No main engine, no drafters.
+      - name: Carry the train's engines from upstream's feed
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+        run: |
+          python tools/fork/fork_release.py carry --train wolf --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" \
+            --upstream-sig "$RUNNER_TEMP/up/strata-feed.json.sig" --upstream-tag "$UPSTREAM_TAG" --out "$RUNNER_TEMP/carry"
+      # The folder that is published, flat: the installers read every file from one release folder.
+      - name: Lay out the release folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP"/build/control/strata-control-*.tar.gz "$RUNNER_TEMP/release/"
+          cp "$RUNNER_TEMP/build/install.sh" "$RUNNER_TEMP/build/install.ps1" "$RUNNER_TEMP/release/"
+      # The secret is the content of feed-key.json, as it is or base64-encoded. It reaches this step as an environment
+      # value, is written to a file only this user can read, outside the checkout, and is never printed. Its seed must
+      # be 32 bytes of base64 on one line, and it is masked in the log before anything else is said, in case a later
+      # line would show it. A key file with another key_id or another public key than the train's stops here. A seed
+      # that does not belong to that public key stops at signing, one step on. The Python runs with -I: nothing of the
+      # checkout is on its import path.
+      - name: Write the signing key
+        env:
+          WOLF_FEED_KEY: ${{ secrets.WOLF_FEED_KEY }}
+          PUB: ${{ needs.plan.outputs.public_key }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/wolf-key"
+          python -I - <<'PY'
+          import base64, json, os, re, sys
+          raw = os.environ.get("WOLF_FEED_KEY", "").strip()
+          if not raw:
+              sys.exit("The secret WOLF_FEED_KEY is empty: put the content of feed-key.json (or its base64 form) into the wolf-release environment.")
+          if not raw.startswith("{"):
+              try:
+                  raw = base64.b64decode("".join(raw.split()), validate=True).decode("utf-8")
+              except Exception:
+                  sys.exit("The secret WOLF_FEED_KEY is neither the text of feed-key.json nor its base64 form.")
+          try:
+              key = json.loads(raw)
+              seed, key_id = key["seed"], key["key_id"]
+              if not (isinstance(seed, str) and seed and isinstance(key_id, str)):
+                  raise ValueError
+          except Exception:
+              sys.exit("The secret WOLF_FEED_KEY is not a key file made by feed_tool.py keygen.")
+          if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", seed):
+              sys.exit("The secret WOLF_FEED_KEY has a seed that is not 32 bytes of base64 on one line.")
+          print("::add-mask::" + seed)
+          with open(os.environ["PUB"], encoding="utf-8") as stream:
+              want = json.load(stream)["keys"][0]
+          if key_id != want["key_id"]:
+              named = key_id if re.fullmatch(r"[0-9a-f]{16}", key_id) else "another key"
+              sys.exit(f"The secret holds the key {named} and the train's public key file is {want['key_id']}: they must be one pair.")
+          if key.get("public") != want["public"]:
+              sys.exit(f"The secret names the key {want['key_id']} with another public key than the train's public key file has: they must be one pair.")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "wolf-key", "feed-key.json")
+          with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+              json.dump(key, stream)
+          print("signing key", key_id)
+          PY
+      # Control and the train's shape engines, channel wolf, no expiry. No --engine, no --drafters, no --models.
+      - name: Sign the feed
+        env:
+          KEY: ${{ runner.temp }}/wolf-key/feed-key.json
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          sequence=$(python tools/fork/fork_release.py sequence --train wolf --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N")
+          python tools/packaging/feed_tool.py build-feed --out "$RUNNER_TEMP/release" --key "$KEY" --channel wolf --sequence "$sequence" \
+            --shapes "$RUNNER_TEMP/carry/shapes" --control "$RUNNER_TEMP/build/control" --no-dsv41-carry
+      - name: Remove the signing key
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP/wolf-key"
+      # What install.sh does before it installs: the Terminal that was just packed reads the signed feed with the keys
+      # and the channel baked into it. This is the last step that runs packaged code, and it comes before the audit:
+      # after the audit nothing but this workflow's own commands touches the release folder.
+      - name: The packed Terminal accepts the feed
+        run: |
+          mkdir -p "$RUNNER_TEMP/try/terminal" "$RUNNER_TEMP/try/home"
+          tar -xzf "$RUNNER_TEMP"/release/strata-control-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP/try/terminal"
+          chmod +x "$RUNNER_TEMP/try/terminal/bin/strata"
+          HOME="$RUNNER_TEMP/try/home" STRATA_COMPONENTS_DIR="$RUNNER_TEMP/try/components" \
+            "$RUNNER_TEMP/try/terminal/bin/strata" update --check --no-engine --feed "$RUNNER_TEMP/release"
+      # verify-feed reads the feed as a Terminal does. The audit is the gate: signed with exactly the Wolf key, channel
+      # wolf, the sequence of this release, Control and the train's shape engines and nothing else, every archive whole
+      # and baked for the train (it opens each one), the installers on the rolling address.
+      - name: Check the feed and the release folder
+        env:
+          PUB: ${{ needs.plan.outputs.public_key }}
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          python tools/packaging/feed_tool.py verify-feed "$RUNNER_TEMP/release" --pub "$PUB"
+          python tools/fork/fork_release.py audit "$RUNNER_TEMP/release" --train wolf --pub "$PUB" \
+            --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N"
+      - name: Write the release notes
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          python tools/fork/fork_release.py notes --train wolf --tag "$TAG" --release "$RUNNER_TEMP/release" \
+            --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" --commit "$commit" --out "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      # From here on the steps talk to GitHub's releases. No rehearsal runs them: they are tested against a stand-in
+      # for gh (test_fork_wolf_release.py), and the first release is their first run on GitHub.
+      #
+      # How every one of them asks what exists: it lists the releases (drafts too) and looks for the tag in the list.
+      # "Not there" is then a list without the tag, read from a call that worked. A call that fails for any reason (a
+      # server error, a rate limit, a refused token) stops the step. No error text is read to tell the two apart.
+      #
+      # A Terminal remembers the highest feed sequence it has read and refuses a lower one. So a release whose sequence is
+      # below the one the rolling release serves now (an older N pushed late, an older upstream base) is stopped here,
+      # before anything is published. The same sequence is a run made again for the same tag, and goes on. No rolling
+      # release yet, or one without a feed (the first release of the train): nothing to compare.
+      # A number that does not follow the last one is only a warning: a skipped N can never be released later, and
+      # whether that was meant is the owner's call.
+      - name: The rolling release is not newer than this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ROLLING: ${{ needs.plan.outputs.rolling_tag }}
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rolling-before"
+          gh release list --limit 1000 --json tagName,isDraft,isLatest --jq '.[] | [.tagName, .isDraft, .isLatest] | @tsv' > "$RUNNER_TEMP/rolling-before/releases.tsv"
+          there=$(awk -F'\t' -v tag="$ROLLING" '$1 == tag { print $2 }' "$RUNNER_TEMP/rolling-before/releases.tsv")
+          feed=
+          if [ -n "$there" ]; then
+            gh release view "$ROLLING" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/rolling-before/assets.txt"
+            feed=$(awk '$0 == "strata-feed.json"' "$RUNNER_TEMP/rolling-before/assets.txt")
+          fi
+          if [ -n "$feed" ]; then
+            gh release download "$ROLLING" --pattern strata-feed.json --dir "$RUNNER_TEMP/rolling-before" --clobber
+            python -I - "$RUNNER_TEMP/rolling-before/strata-feed.json" "$RUNNER_TEMP/release/strata-feed.json" "$N" <<'PY'
+          import json, sys
+          def sequence(path):
+              try:
+                  with open(path, encoding="utf-8") as stream:
+                      value = json.load(stream).get("sequence")
+              except (OSError, ValueError, AttributeError):
+                  return None
+              return value if isinstance(value, int) and not isinstance(value, bool) else None
+          served, built, n = sequence(sys.argv[1]), sequence(sys.argv[2]), int(sys.argv[3])
+          print(f"the rolling release serves sequence {served}; this release is {built}")
+          if served is None or built is None:
+              sys.exit("The feed of the rolling release or of this release has no sequence that can be read, so nobody can say which is newer. Nothing was published.")
+          if served > built:
+              sys.exit("The rolling release is newer than this release: a Wolf Terminal that has read it would refuse this feed. Nothing was published.")
+          step = built - served
+          if 1 < step < n:
+              print(f"::warning::This is release {n}, and the rolling release serves release {n - step} of the same upstream version: {step - 1} number(s) were skipped and cannot be released later.")
+          elif step >= n and n != 1:
+              print(f"::warning::This is the first Wolf release on this upstream version and its N is {n}, not 1: the numbers below {n} cannot be released on this version later.")
+          PY
+          else
+            echo "no rolling release with a feed yet: this is the first one"
+            if [ "$N" != 1 ]; then
+              echo "::warning::This is the first Wolf release and its N is $N, not 1: the numbers below $N cannot be released on this upstream version later."
+            fi
+          fi
+      # The rolling release is made here when it is not there yet, before anything of this release is published: making
+      # it also makes the tag `wolf`, and a repository that refuses that (a tag ruleset) must stop the run now, not
+      # after the tag's own release is out. A release made here holds no files until the step that fills it.
+      - name: The rolling release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ROLLING: ${{ needs.plan.outputs.rolling_tag }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          gh release list --limit 1000 --json tagName,isDraft,isLatest --jq '.[] | [.tagName, .isDraft, .isLatest] | @tsv' > "$RUNNER_TEMP/releases.tsv"
+          there=$(awk -F'\t' -v tag="$ROLLING" '$1 == tag { print $2 }' "$RUNNER_TEMP/releases.tsv")
+          if [ -z "$there" ]; then
+            gh release create "$ROLLING" --target "$commit" --latest=false --title "Strata Wolf (rolling)" --notes "The first Wolf release is being published. Its files follow in the same run."
+            echo "made the rolling release $ROLLING"
+          else
+            echo "the rolling release $ROLLING is there"
+          fi
+      # The release of the tag itself: a draft first, the files, then published. It keeps this release's files for good,
+      # and it is the record. --latest=false on every call: see the header.
+      # A run made again while the release is still a draft (an upload failed) fills the draft with this run's files
+      # and publishes it with this run's notes: the draft's own notes are an earlier run's, and the tag may have moved
+      # to another commit since.
+      # A run made again after it was published (a later step failed, or the tag was pushed again) changes nothing in
+      # it: the record's own files and notes are taken in place of what this run built, and the next steps check and
+      # publish those. So the rolling release never serves other bytes than the record under one sequence.
+      - name: Publish the release of this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          gh release list --limit 1000 --json tagName,isDraft,isLatest --jq '.[] | [.tagName, .isDraft, .isLatest] | @tsv' > "$RUNNER_TEMP/releases.tsv"
+          draft=$(awk -F'\t' -v tag="$TAG" '$1 == tag { print $2 }' "$RUNNER_TEMP/releases.tsv")
+          case "$draft" in
+            '')
+              gh release create "$TAG" --verify-tag --draft --latest=false --title "Strata $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+              draft=true ;;
+            true|false) ;;
+            *)
+              echo "::error::More than one release carries the tag $TAG. Remove the ones that are not wanted by hand, then run this job again. Nothing was published."
+              exit 1 ;;
+          esac
+          if [ "$draft" = true ]; then
+            gh release upload "$TAG" --clobber strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
+            gh release edit "$TAG" --draft=false --latest=false --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            echo "::warning::The release $TAG was published before this run. Its files are the record: they are taken from it, checked again and put on the rolling release. What this run built is not published."
+            rm -f strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
+            gh release download "$TAG" --dir . --pattern 'strata-control-*.tar.gz' --pattern install-manifest.txt --pattern install.sh --pattern install.ps1 --pattern strata-feed.json --pattern strata-feed.json.sig
+            gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          fi
+      # The same two checks as before the notes, on the folder as it is now. After a first run these are the files that
+      # just passed. After a run made again they are the record's files, downloaded a moment ago: a record that does
+      # not pass for this commit (a tag moved to a commit with another policy, a file changed by hand) stops here,
+      # before the rolling release is touched. Nothing runs packaged code after this step.
+      - name: The files for the rolling release pass the checks
+        env:
+          PUB: ${{ needs.plan.outputs.public_key }}
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          python tools/packaging/feed_tool.py verify-feed "$RUNNER_TEMP/release" --pub "$PUB"
+          python tools/fork/fork_release.py audit "$RUNNER_TEMP/release" --train wolf --pub "$PUB" \
+            --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N"
+      # The rolling release at the fixed tag is the address every Wolf install reads. Its files are replaced one by one,
+      # the feed and its signature last. gh replaces a file by removing it and uploading it again, and two releases on
+      # one upstream version have archives of the same name. So while this step runs the address can serve an archive
+      # that does not match the manifest yet, or miss a file: an install in that time stops at the checksum or at the
+      # signature, it never installs something unsigned. Each upload is tried three times. If the step still fails the
+      # address stays in that state until this job is run again: run it again.
+      # Then the Control archives of an earlier release go, and the title and the notes become this release's.
+      # The move of the tag `wolf` to this commit comes last and may be refused (a tag ruleset): the files are served by
+      # the release, not by where the tag points, so a refusal is a warning and the release stands.
+      - name: Bring the rolling release up to date
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          ROLLING: ${{ needs.plan.outputs.rolling_tag }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          cd "$RUNNER_TEMP/release"
+          for file in strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig; do
+            for try in 1 2 3; do
+              if gh release upload "$ROLLING" "$file" --clobber; then
+                break
+              fi
+              if [ "$try" = 3 ]; then
+                echo "::error::$file could not be put on the rolling release in three tries. The rolling address may now hold files of two releases: run this job again."
+                exit 1
+              fi
+              sleep 10
+            done
+          done
+          gh release view "$ROLLING" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/rolling-assets.txt"
+          while IFS= read -r name; do
+            case "$name" in
+              strata-control-*) [ -f "$name" ] || gh release delete-asset "$ROLLING" "$name" --yes ;;
+            esac
+          done < "$RUNNER_TEMP/rolling-assets.txt"
+          gh release edit "$ROLLING" --latest=false --title "Strata Wolf (rolling): $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$ROLLING" -f sha="$commit" -F force=true > /dev/null \
+            || echo "::warning::The tag $ROLLING was not moved to $commit. The rolling release's files, title and notes are up to date, and installs do not read the tag."
+      # The proof that the address serves this release: the feed and its signature, downloaded again, byte for byte.
+      - name: The rolling address serves what was built
+        env:
+          ROLLING_URL: ${{ needs.plan.outputs.rolling_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/back"
+          for name in strata-feed.json strata-feed.json.sig; do
+            curl -fsSL --connect-timeout 15 --max-time 120 --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/back/$name" "$ROLLING_URL/$name"
+            cmp "$RUNNER_TEMP/release/$name" "$RUNNER_TEMP/back/$name"
+          done
+      # If the release GitHub calls the latest one is ever a Wolf release, the mbp.rtx machines are reading a feed they
+      # do not trust: fail loudly so that the owner sets it right. A list that cannot be read fails too.
+      - name: The repository's latest release is not a Wolf release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ROLLING: ${{ needs.plan.outputs.rolling_tag }}
+        run: |
+          gh release list --limit 1000 --json tagName,isDraft,isLatest --jq '.[] | [.tagName, .isDraft, .isLatest] | @tsv' > "$RUNNER_TEMP/releases-after.tsv"
+          latest=$(awk -F'\t' '$3 == "true" { print $1 }' "$RUNNER_TEMP/releases-after.tsv")
+          echo "latest release: ${latest:-none}"
+          wolf=$(awk -F'\t' -v tag="$ROLLING" '$3 == "true" && ($1 == tag || $1 ~ /-wolf\./) { print $1 }' "$RUNNER_TEMP/releases-after.tsv")
+          if [ -n "$wolf" ]; then
+            echo "::error::GitHub shows the Wolf release $wolf as the latest release of this repository"
+            exit 1
+          fi
+
+  rehearse:
+    name: Rehearsal (nothing is published)
+    needs: [plan, control]
+    if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The steps of the publish job up to the audit and the notes, with the throwaway key of the plan job. The key that
+      # signs here is the one the rehearsal's Control packages trust, so the last step can ask a packed Terminal.
+      # None of the publish job's steps that talk to GitHub's releases run here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: The Control packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: wolf-rehearsal-control-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/build
+      - name: The rehearsal's key pair
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: wolf-rehearsal-key
+          path: ${{ runner.temp }}/rehearsal-key
+      - name: Upstream's signed feed for the base release
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/up"
+          for name in strata-feed.json strata-feed.json.sig; do
+            curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 -o "$RUNNER_TEMP/up/$name" \
+              "https://github.com/Niko1221/Strata/releases/download/$UPSTREAM_TAG/$name"
+          done
+      - name: Carry the train's engines from upstream's feed
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+        run: |
+          python tools/fork/fork_release.py carry --train wolf --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" \
+            --upstream-sig "$RUNNER_TEMP/up/strata-feed.json.sig" --upstream-tag "$UPSTREAM_TAG" --out "$RUNNER_TEMP/carry"
+      - name: Lay out the release folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP"/build/control/strata-control-*.tar.gz "$RUNNER_TEMP/release/"
+          cp "$RUNNER_TEMP/build/install.sh" "$RUNNER_TEMP/build/install.ps1" "$RUNNER_TEMP/release/"
+      - name: Sign the feed
+        env:
+          KEY: ${{ runner.temp }}/rehearsal-key/feed-key.json
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          sequence=$(python tools/fork/fork_release.py sequence --train wolf --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N")
+          python tools/packaging/feed_tool.py build-feed --out "$RUNNER_TEMP/release" --key "$KEY" --channel wolf --sequence "$sequence" \
+            --shapes "$RUNNER_TEMP/carry/shapes" --control "$RUNNER_TEMP/build/control" --no-dsv41-carry
+      - name: Check the feed and the release folder
+        env:
+          PUB: ${{ runner.temp }}/rehearsal-key/feed-key.pub.json
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          python tools/packaging/feed_tool.py verify-feed "$RUNNER_TEMP/release" --pub "$PUB"
+          python tools/fork/fork_release.py audit "$RUNNER_TEMP/release" --train wolf --pub "$PUB" \
+            --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N"
+      - name: Write the release notes
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          python tools/fork/fork_release.py notes --train wolf --tag "$TAG" --release "$RUNNER_TEMP/release" \
+            --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" --commit "$commit" --out "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      # What a release would have published, to look at: the release folder and the notes. Kept before the last step, so
+      # it is there even when that step fails. Kept for a day only: the folder is signed with a key that is public.
+      - name: Keep the notes beside the release folder
+        run: cp "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/release/RELEASE-NOTES.md"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: wolf-rehearsal-release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 1
+      - name: The packed Terminal accepts the feed
+        run: |
+          mkdir -p "$RUNNER_TEMP/try/terminal" "$RUNNER_TEMP/try/home"
+          tar -xzf "$RUNNER_TEMP"/release/strata-control-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP/try/terminal"
+          chmod +x "$RUNNER_TEMP/try/terminal/bin/strata"
+          HOME="$RUNNER_TEMP/try/home" STRATA_COMPONENTS_DIR="$RUNNER_TEMP/try/components" \
+            "$RUNNER_TEMP/try/terminal/bin/strata" update --check --no-engine --feed "$RUNNER_TEMP/release"
