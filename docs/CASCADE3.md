@@ -1,6 +1,9 @@
 # Nemotron-Labs-Cascade-3 on the Wolf train
 
-Work in progress on the branch `wolf/cascade-3`. Nothing here ships yet.
+Work in progress. The plan below was finalized on the branch `wolf/cascade-3` and merged as pull request #74;
+the bring-up ran as child tickets and merged as pull requests #75-#91 on kingdonb/Strata, all on 2026-12-20
+(measured results in the bring-up section below). The engine matches the reference on
+NVIDIA's BF16 weights; nothing ships yet — no quant, no release, no catalog entry.
 
 **The goal.** Serve `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` from a Wolf install on the `rtx` box (RTX 5060 Ti
 16 GB, Intel i5-10400, 76 GB RAM), fast enough to be the everyday model for Hermes. Then add it to the Wolf
@@ -44,7 +47,7 @@ without waiting for upstream Strata, as it did for Qwen3.6
   none is vetted today.
 - Never the abliterated or "Heretic" variants.
 - License: **OpenMDW-1.1** (`https://openmdw.ai/license/1-1/`), not Apache. The modeling code is Apache-2.0. The
-  owner reads the license before the model ships.
+  owner read the license and approved it on 2026-12-20.
 
 ## The architecture
 
@@ -201,18 +204,56 @@ In the terms of T-0056's table:
 Decode decides it. The bar is clearly better than NemoChonk Compact's 26-32 tok/s. Near Qwen4 Compact's 77-113
 tok/s on the same card, the Wolf train has an everyday model.
 
+## The bring-up, 2026-12-20 (pull requests #74-#91)
+
+The plan above ran as child tickets, merged one pull request at a time, all on 2026-12-20 on kingdonb/Strata:
+the sibling skeleton (#75), the serve dialect (#76), the reference harness (#77), the engine pieces — Mamba-2,
+weight table, MoE, attention, 16 GB planner, 52-block driver, unified CMake (#78-#84) — the serve line protocol
+(#85), the safetensors loader (#86), the container (#87), the Mamba-2 fix (#88), the real-weights parity runner
+(#89), the post-norm_f compare (#90) and the `strata-cascade3` binary (#91).
+
+Everything below was measured on chudmax (RTX 5060 Ti 16 GB, sm_120, CUDA 13.0.88) on 2026-12-20.
+
+- **Weights.** NVIDIA's BF16 files downloaded to chudmax, ungated: 31 files, 13 safetensors shards, 63.18 GB.
+  The engine reads them directly, no conversion.
+- **License.** OpenMDW-1.1 read and approved by the owner (see "Where the weights come from" above).
+- **Two real bugs caught.**
+  1. The fork's Mamba-2 CPU reference and CUDA kernels updated the state as `h = decay * h + B * x`. NVIDIA's
+     `modeling_nemotron_h.py` (lines 585-595) discretizes `dB = dt * B`, `dBx = dt * B * x`. PR #88 fixed the
+     reference and the kernels; the CUDA decode then matched the CPU reference bitwise.
+  2. A bug in NVIDIA's own file: `torch_forward`'s prefill spreads B over the head groups with
+     `B.repeat(1, 1, 8, 1)` instead of `repeat_interleave(8, dim=2)`, scrambling the 8 groups against the 64
+     heads. With the file as shipped, the reference run put `' Paris'` at 5.594; patched to `repeat_interleave`,
+     it was the top token at 18.625. The Step-1 reference files were captured with the patched file.
+- **Tests.** 10/10 ctest passed inside `nvidia/cuda:13.0.2-devel-ubuntu24.04`: the unified tree's 8 tests plus
+  the standalone loader and serve tests.
+- **Real-BF16 parity, all 52 blocks** (`c3_parity_check`, built `-Wall -Wextra -Werror`): EXIT 0 / PARITY OK.
+  Minimum per-block cosine 0.999099704 (block 6), post-norm_f cosine 0.999841109, all-vocab logits cosine
+  0.999560655; the top 5 tokens match exactly, led by token 6993 (`' Paris'`, 18.5826 against the reference's
+  18.6250). Peak RSS 15.64 GB; 4.0 s to load, 30.6 s for 6 tokens.
+- **Mamba-2 CUDA decode** against the CPU reference, live on the card: max_abs_diff 0.000e+00, bitwise exact.
+- **`strata-cascade3`** built with `-DSTRATA_CASCADE3_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`: all three CUDA
+  kernel archives probed OK on the hardware, and `--serve` answered `<s>The capital of France is` with ` Paris`
+  over the line protocol. That run went through the CPU reference path, about 12.8 s/token; the GPU cuBLAS trunk
+  and expert pool are in flight.
+- **The container.** The multi-stage CUDA 13.0 build (`engine/src/cascade3/docker/Dockerfile`) is ready for work
+  deployment; no weights are baked in.
+
 ## Status
 
 | Step | State |
 | --- | --- |
-| Branch, plan, owner's ruling recorded | done, 2026-12-20 |
+| Branch, plan, owner's ruling recorded | done, 2026-12-20 (PR #74) |
+| License (OpenMDW-1.1) | read and approved by the owner, 2026-12-20 |
 | Engine shape | decided: a sibling engine borrowing NemoChonk's pieces (2026-12-20, review) |
 | Who quantizes it | open, non-blocking: a vetted source, or the fork — only the 16 GB shipping pack waits on it |
-| CPU bring-up, `engine/src/cascade3/` | merged, all CPU-tested with no GPU and wired into one CMake tree with an end-to-end CPU test (`c3_e2e_test.cpp`): config (`c3_config.hpp`), Mamba-2 (`mamba2/`), attention (`attn/`), MoE (`moe/`), weight table (`weights/`), memory planner and the `[c3] PLAN` line (`plan/`), the 52-block forward driver (`runtime/`) |
-| CPU bring-up, around the engine | merged: the serve dialect (`terminal/serve/cascade3_dialect.py` with `cascade3_kind.py`) and the reference harness (`tools/fork/cascade3_reference.py`) |
-| Next gate | Step 1 on chudmax: the live GPU BF16 reference capture (token ids, per-layer hiddens, first logits). The engine steps after it are checked against these files |
-| 1. Reference outputs | not started — the next gate; runs on the chudmax node |
-| 2-8 | not started |
+| Weights on chudmax | done, 2026-12-20: NVIDIA's BF16 files, ungated — 31 files, 13 shards, 63.18 GB |
+| CPU bring-up, `engine/src/cascade3/` | merged (PRs #75, #78-#84, #86): config (`c3_config.hpp`), Mamba-2 (`mamba2/`), attention (`attn/`), MoE (`moe/`), weight table (`weights/`), memory planner and the `[c3] PLAN` line (`plan/`), the 52-block forward driver (`runtime/`), the unified CMake tree with `c3_e2e_test.cpp`, the BF16 safetensors loader (`loader/`) |
+| CPU bring-up, around the engine | merged (PRs #76-#77): the serve dialect (`terminal/serve/cascade3_dialect.py` with `cascade3_kind.py`) and the reference harness (`tools/fork/cascade3_reference.py`) |
+| 1. Reference outputs | done, 2026-12-20: captured on chudmax with NVIDIA's prefill patched to `repeat_interleave`; `c3_parity_check` compares against these files |
+| 2-7. Real-weights bring-up | done 2026-12-20 (PRs #85, #87-#91): full 52-block BF16 parity EXIT 0 (top-5 exact, `' Paris'` led), Mamba-2 CUDA decode bitwise exact on the card, 10/10 ctest in the CUDA 13.0 container, `--serve` over the line protocol, the container image ready; measured numbers in the section above |
+| Still open in 2-7 | the GPU cuBLAS trunk and on-card expert pool (the CPU reference path serves at about 12.8 s/token), the fast Mamba-2 SSD prefill scan, the 64-greedy-token gate |
+| 8. The Wolf catalog | not started |
 
 ## For the agent who picks this up
 
@@ -236,5 +277,7 @@ it. What a ticket needs to know that is not in the code:
   whole check before a code merge (`--only STEP` runs one step); a docs-only change runs the docs checks.
 - **Claims.** Give each measured number with what it was measured on. Mark a finding from reading code as static
   analysis. Keep the status table above up to date.
-- Start with step 1, the reference. Nothing else can be checked without it.
+- Step 1 and the bring-up are done (2026-12-20, see the Status table). The next gate is the GPU serving path —
+  the cuBLAS trunk and the on-card expert pool — so decode speed can be measured against NemoChonk Compact's
+  26-32 tok/s.
 
