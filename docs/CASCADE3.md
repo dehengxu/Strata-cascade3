@@ -239,6 +239,33 @@ Everything below was measured on chudmax (RTX 5060 Ti 16 GB, sm_120, CUDA 13.0.8
 - **The container.** The multi-stage CUDA 13.0 build (`engine/src/cascade3/docker/Dockerfile`) is ready for work
   deployment; no weights are baked in.
 
+
+## Live Q4G32 benchmarks on `chudmax` (2026-12-20, PRs #93-#102)
+
+Measured on `chudmax` (RTX 5060 Ti 16 GB, `sm_120`, Intel i5-10400, PCIe Gen3 x8, CUDA 13.0.88 + cuBLAS),
+real `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` weights, zero `ggml` / `llama.cpp`:
+
+- **Native Q4G32 pack** (`c3_quantize --keep-bf16-trunk`, PR #98): 6,243 tensors -> 237 FP32 (0.03 GiB) +
+  118 BF16 (4.09 GiB) + 5,888 Q4G32 routed experts (15.39 GiB, **3.56x smaller** than 54.71 GiB BF16) =
+  **19.51 GiB** total (`cascade3-q4g32-bf16trunk.c3q`).
+- **Q4G32 CUDA GEMV parity** (`1856x2688` on `sm_120`): `max_abs_diff = 1.740e-05` vs CPU ref;
+  PR #102 (4 warps/block, `__restrict__`, `__ldg()`, hardware `__half2float()`, `float2` reads) matched
+  the previous kernel with 0 bitwise diffs across 6,700+ rows.
+- **Quality check** (`is_prime(n)` chat prompt, 256 tokens greedy): clean `<think>...</think>` reasoning
+  and correct working Python `is_prime(n)`.
+
+| Build | Context | Prefill | Decode tok/s | Hit rate | H2D MiB/tok |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU FP32 ref | 4K | 114,137 ms (6 tok) | 0.08 tok/s | - | - |
+| GPU BF16 (PR #96) | 4K | 1,375 ms (6 tok) | 4.12 tok/s | ~12% | ~2,300 |
+| GPU Q4G32, 1,229 slots (PR #99/#100) | 4K | 1,571 ms (25 tok) | 20.45 tok/s | 75.0% | 184.99 |
+| GPU Q4G32 + pool fix, 1,875 slots (PR #101) | 131K | 978 ms (25 tok) | 29.51 tok/s | 88.8% | 83.02 |
+| **GPU Q4G32 + fast GEMV, 1,875 slots (PR #102)** | **131K** | **893 ms (25 tok)** | **32.85 tok/s** | **88.8%** | **83.02** |
+
+At **full 131,072 context** (KV 0.75 GiB, Mamba-2 states 0.05 GiB, expert pool 9.80 GiB = 1,875/2,944 slots
+resident, 15.39 GiB pinned host RAM), decode is **422x faster than CPU**, ahead of NemoChonk Ultra (22 tok/s)
+and matching/beating NemoChonk Compact (26-32 tok/s) on the same card.
+
 ## Status
 
 | Step | State |
