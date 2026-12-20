@@ -6,7 +6,10 @@
 // [c3] PLAN startup line), the safetensors loader (loader/c3_safetensors.hpp, the BF16 shard
 // reader), the three block references (mamba2/, attn/, moe/, plain FP32) behind the runtime's
 // injected-mixer trunk (runtime/c3_forward.hpp) and the stdin/stdout line protocol
-// (serve/c3_serve_proto.hpp).  The weight-source, expert-cache and mixer shapes below mirror
+// (serve/c3_serve_proto.hpp).  Under -DSTRATA_CASCADE3_CUDA=ON the GPU execution engine joins
+// them (gpu/c3_gpu_engine.{hpp,cu}, through the C++-linkable facade c3_gpu_bridge.{hpp,cu}):
+// --backend cuda then runs the real BF16/cuBLAS decode_step on the card instead of serving on
+// the CPU references.  The weight-source, expert-cache and mixer shapes below mirror
 // c3_parity_check.cpp - the same verified structures, changed to return errors instead of
 // die()ing so a serving engine can fail one request cleanly.  Hoisting the shared shapes into
 // a header both files include is a later refactor; this file keeps the parity check untouched.
@@ -14,7 +17,7 @@
 // CLI:
 //   strata-cascade3 --plan-only [--ctx N] [--slots N]
 //   strata-cascade3 --serve [--model-dir DIR] [--backend cpu|cuda] [--ctx N] [--slots N]
-//                   [--expert-cache-mb N]
+//                   [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]
 //   strata-cascade3 --help
 //
 //   --model-dir DIR      the checkpoint directory: model.safetensors.index.json plus the BF16
@@ -24,6 +27,8 @@
 //                        READY banner and a load failure exits 2 before serving.
 //   --ctx N              the context ceiling per slot, in tokens (default 131072).  The
 //                        session caps every request at it; the plan line prints the KV cost.
+//                        A cuda serve caps it at the arch's context_length (the card-side KV
+//                        planes are sized up front, not grown on demand) and says so.
 //   --slots N            parallel slots, each with its own Mamba-2 state and KV slice
 //                        (default 1).  A GEN takes the next slot round-robin and resets it:
 //                        the protocol has no conversation cache, so a request never reads a
@@ -31,27 +36,41 @@
 //   --plan-only          print the real '[c3] PLAN ...' line for --ctx/--slots and exit 0.
 //                        No weights are read, no GPU is touched.
 //   --backend cpu|cuda   what the binary reaches for at startup (default: cuda when compiled
-//                        with the kernels, cpu otherwise; --backend cpu on a CUDA build skips
-//                        the GPU entirely).  cpu: the verified FP32 references with the
-//                        streaming routed-expert LRU cache, exactly c3_parity_check's path.
-//                        cuda: the binary links the three kernel libraries and at startup
-//                        launches one decode of each family on zero data (a real launch, the
-//                        result copied back and checked) - and then serves on the CPU
-//                        references, because the full GPU path is still being wired: the
-//                        BF16/quant trunk matmuls, the embedding row decode, the lm_head GEMV
-//                        and a card-side expert cache have no CUDA implementation yet.  The
-//                        binary claims exactly that, on the [c3] gpu: lines, and INFO reports
-//                        backend=cpu (what computes) with a gpu= field (what the GPU does).
+//                        with the GPU side, cpu otherwise).  cpu: the verified FP32
+//                        references with the streaming routed-expert LRU cache, exactly
+//                        c3_parity_check's path.  cuda (a STRATA_CASCADE3_CUDA build): the
+//                        GPU engine serves - the trunk loads to the card as the checkpoint's
+//                        BF16 bytes (the vectors the kernels read decode to FP32 first), all
+//                        2944 routed experts fill the engine's pinned host RAM store, and
+//                        every decode_step is one token through the 52-block trunk on one
+//                        stream (cuBLAS GEMVs in BF16 with FP32 accumulate, the sibling
+//                        kernels, the expert pool as an LRU read cache over the pinned
+//                        store).  Greedy only: decode_step returns the argmax token and no
+//                        logits, so a GEN with temperature > 0 (or top-k/top-p) answers ERR
+//                        gpu_greedy_only; the CPU references stay the sampling path.  No card
+//                        or driver, or a failed engine start: exit 2 with the reason, or
+//                        serve on the CPU references when --cpu-fallback asked for that.
 //   --expert-cache-mb N  the routed-expert LRU budget in MB (default 4096; a top-6 selection
-//                        is 240 MB FP32, so 4096 holds about 16 layers' worth).
+//                        is 240 MB FP32, so 4096 holds about 16 layers' worth).  A cpu-backend
+//                        knob: the cuda backend pins the whole expert set in host RAM and
+//                        says so once, on a [c3] gpu: line.
+//   --vram-experts-mb N  the cuda backend's VRAM expert-pool budget in MB.  Default -1: the
+//                        count is computed to fit - the card's free VRAM after the trunk, minus
+//                        the KV planes, the per-slot Mamba-2 states, a scratch and cuBLAS
+//                        workspace allowance and the plan's 512 MiB reserve, divided by one
+//                        expert's bytes.  Given, it caps that count (0 empties the pool, and
+//                        every routed-expert step then fails).
+//   --cpu-fallback       on a failed cuda start (no GPU or driver, a failed engine init or
+//                        load), serve on the CPU references with an honest [c3] line instead
+//                        of exiting 2.
 //
 // Protocol (--serve): the session prints INFO engine=strata-cascade3-0 arch=nemotron_h_moe
-// backend=cpu max_ctx=<ctx> blocks=52 vocab=131072 slots=<n> weights=<loaded|unloaded> gpu=<...>
-// then READY <ctx> stop, then answers GEN with T lines and a 5-field DONE (or ERR, and stays
-// alive), STOP mid-request, QUIT/EXIT/EOF a clean exit 0.  EOS ids 2 and 11 (the config's
-// eos_token_ids).  The [c3] ... startup logs share stdout with the protocol lines and all come
-// before the INFO; the plan line is the first line printed, the way the family's engines log
-// their startup.
+// backend=<cpu|cuda> max_ctx=<ctx> blocks=52 vocab=131072 slots=<n> weights=<loaded|unloaded>
+// gpu=<...> - the cuda path's gpu= field is cublas-bf16 - then READY <ctx> stop, then answers
+// GEN with T lines and a 5-field DONE (or ERR, and stays alive), STOP mid-request, QUIT/EXIT/EOF
+// a clean exit 0.  EOS ids 2 and 11 (the config's eos_token_ids).  The [c3] ... startup logs
+// share stdout with the protocol lines and all come before the INFO; the plan line is the first
+// line printed, the way the family's engines log their startup.
 //
 // Memory (cpu backend, a loaded model): nothing close to the checkpoint's 63 GB is ever held.
 // The routed experts (about 60 GB BF16) stream through the LRU cache, the Mamba-2 and
@@ -60,13 +79,26 @@
 // (1.4 GB, read by every step).  The KV cache (FP32, the verified dtype, twice the plan's
 // BF16 KV rate) grows with the requests up to --ctx.  A bare --serve holds none of this.
 //
+// Memory (cuda backend, a loaded model): the trunk rides the card as BF16 (about 4.1 GiB: the
+// embedding table and the untied lm_head at 704 MB each, the Mamba-2 and attention matrices,
+// the shared experts, the router and the norms), plus the engine's own allocations - the KV
+// planes in BF16 (6144 B/token/slot at full context), the Mamba-2 states in FP32 (about
+// 48 MB/slot) and the step scratch.  All 2944 routed experts (about 54.7 GiB) pin into the
+// engine's host RAM store at load; the VRAM slot pool over it (the plan's resident_experts,
+// about 500 slots on a 16 GB card after the trunk and the caches) is an LRU read cache, and a
+// miss streams one expert up on the serve stream.  --ctx below the arch's 131072 shrinks the
+// KV planes; --vram-experts-mb caps the pool.
+//
 // Exit codes: 0 ran as asked (--plan-only printed its line, --serve ended on QUIT, EXIT or
 // EOF), 2 an operational error (bad arguments, a missing or wrong checkpoint, a load failure
-// before the banner).
+// before the banner, a cuda start the binary was asked for and could not deliver and
+// --cpu-fallback did not waive).
 //
 // Build (the CMakeLists.txt beside this file): an optional target, built whenever this tree
-// configures, with the CUDA kernels linked in under -DSTRATA_CASCADE3_CUDA=ON (needs a CUDA
-// toolkit; the CPU-only build stays the default, and the eight ctest targets never change):
+// configures, CPU-only by default (the eight ctest targets never change).  Under
+// -DSTRATA_CASCADE3_CUDA=ON the gpu/ directory folds in, the binary links the
+// libc3_gpu_engine.a engine library plus the bridge TU, and STRATA_CASCADE3_HAS_GPU_ENGINE=1
+// turns the --backend cuda serve path on:
 //
 //   cmake -S engine/src/cascade3 -B build-cascade3
 //   cmake --build build-cascade3 --target strata-cascade3
@@ -89,6 +121,10 @@
 #include "moe/c3_moe_cuda.cuh"
 
 #include <cuda_runtime.h>
+#endif
+
+#if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
+#include "c3_gpu_bridge.hpp"  // the C++-linkable facade over the nvcc-only engine class
 #endif
 
 #include <algorithm>
@@ -125,6 +161,9 @@ namespace {
 
 // Compiled with the CUDA kernels (the CMakeLists.txt defines C3_MAIN_WITH_CUDA=1); the
 // preprocessor reads an undefined identifier as 0, so the plain g++ line stays CPU-only.
+// STRATA_CASCADE3_HAS_GPU_ENGINE (defined beside it, with the gpu/ engine library linked)
+// turns the --backend cuda serve path on; without it a CUDA build keeps the probe-only
+// backend of the versions before the engine landed.
 #if C3_MAIN_WITH_CUDA
 constexpr bool kCompiledWithCuda = true;
 #else
@@ -132,6 +171,7 @@ constexpr bool kCompiledWithCuda = false;
 #endif
 constexpr long long kDefaultCtx = 131072;            // the config's context_length
 constexpr double kDefaultExpertCacheMb = 4096.0;     // the serve default (the parity check's is 2048)
+constexpr double kDefaultVramExpertsMb = -1.0;       // -1: the pool fits the free VRAM (see the gpu section)
 
 // ---- exit paths ---------------------------------------------------------------
 
@@ -157,6 +197,8 @@ struct Args {
     bool serve = false;
     std::string backend;  // "", "cpu" or "cuda"; "" is the compiled default
     double expert_cache_mb = kDefaultExpertCacheMb;
+    double vram_experts_mb = kDefaultVramExpertsMb;  // -1: derive the VRAM pool from free VRAM
+    bool cpu_fallback = false;  // a failed cuda start serves on the CPU references instead of exiting
 };
 
 void usage() {
@@ -166,7 +208,7 @@ void usage() {
         "usage:\n"
         "  strata-cascade3 --plan-only [--ctx N] [--slots N]\n"
         "  strata-cascade3 --serve [--model-dir DIR] [--backend cpu|cuda] [--ctx N] [--slots N]\n"
-        "                  [--expert-cache-mb N]\n"
+        "                  [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]\n"
         "  strata-cascade3 --help\n"
         "\n"
         "  --model-dir DIR      the checkpoint directory (model.safetensors.index.json plus its\n"
@@ -176,11 +218,18 @@ void usage() {
         "  --ctx N              the context ceiling per slot, tokens (default 131072)\n"
         "  --slots N            parallel slots (default 1); a GEN takes the next slot round-robin\n"
         "  --plan-only          print the '[c3] PLAN ...' line for --ctx/--slots and exit 0\n"
-        "  --backend cpu|cuda   the startup backend (default cuda when compiled with the CUDA\n"
-        "                       kernels, cpu otherwise); either way the model computes on the\n"
-        "                       verified CPU references in this version, and the [c3] gpu: lines\n"
-        "                       say exactly what the GPU part does\n"
-        "  --expert-cache-mb N  the routed-expert LRU budget in MB (default 4096)\n"
+        "  --backend cpu|cuda   the startup backend (default cuda when compiled with the GPU\n"
+        "                       side, cpu otherwise).  cpu: the verified FP32 references with\n"
+        "                       the streaming routed-expert LRU cache.  cuda (a CUDA build): the\n"
+        "                       GPU engine serves the trunk on the card in BF16/cuBLAS, greedy\n"
+        "                       only (temperature > 0 answers ERR gpu_greedy_only); no card or\n"
+        "                       driver exits 2 unless --cpu-fallback waived it\n"
+        "  --expert-cache-mb N  the routed-expert LRU budget in MB (default 4096); a cpu-backend\n"
+        "                       knob, the cuda backend pins the whole expert set instead\n"
+        "  --vram-experts-mb N  the cuda backend's VRAM expert-pool budget in MB (default: fit\n"
+        "                       the free VRAM after the trunk, the KV planes and the states)\n"
+        "  --cpu-fallback       a failed cuda start serves on the CPU references instead of\n"
+        "                       exiting 2\n"
         "\n"
         "exit: 0 ran as asked, 2 an operational error.\n");
 }
@@ -240,6 +289,15 @@ Args parse_args(int argc, char** argv) {
             if (end == nullptr || *end != '\0' || errno == ERANGE || !std::isfinite(v) || v < 0.0)
                 die("--expert-cache-mb: a finite number of MB, 0 or more");
             a.expert_cache_mb = v;
+        } else if (name == "--vram-experts-mb") {
+            errno = 0;
+            char* end = nullptr;
+            const double v = std::strtod(value(name), &end);
+            if (end == nullptr || *end != '\0' || errno == ERANGE || !std::isfinite(v) || v < 0.0)
+                die("--vram-experts-mb: a finite number of MB, 0 or more");
+            a.vram_experts_mb = v;
+        } else if (name == "--cpu-fallback") {
+            a.cpu_fallback = true;
         } else {
             die("unknown argument '" + arg + "' (try --help)");
         }
@@ -979,14 +1037,17 @@ private:
     bool loaded_ = false;
 };
 
-#if C3_MAIN_WITH_CUDA
+#if C3_MAIN_WITH_CUDA && !defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
 
 // ---- the GPU probe ------------------------------------------------------------
 //
 // One launch per kernel family on zero data, the output copied back and checked: the honest
 // form of "linked" - the binary's kernels really run on the card the binary finds.  Nothing
 // here reads the model and nothing claims a GPU engine; the next line the binary prints says
-// the full GPU path is still being wired.
+// the full GPU path is still being wired.  A build with the GPU execution engine linked
+// (STRATA_CASCADE3_HAS_GPU_ENGINE, the gpu/ directory) replaces this whole section with the
+// serving path further down: --backend cuda runs the engine, and the probe's reason to exist
+// - proving the kernels launch - is the engine's warmup decode.
 
 struct GpuProbe {
     int devices = -1;
@@ -1170,7 +1231,798 @@ std::string backend_diagnostics() {
     return p.all_ok() ? "kernels-only" : "none";
 }
 
-#endif  // C3_MAIN_WITH_CUDA
+#endif  // C3_MAIN_WITH_CUDA && !STRATA_CASCADE3_HAS_GPU_ENGINE (the probe-only CUDA backend)
+
+#if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
+
+// ---- the GPU engine (backend=cuda) --------------------------------------------
+//
+// The CUDA-side execution engine (gpu/c3_gpu_engine.{hpp,cu}, linked as libc3_gpu_engine.a)
+// runs the whole 52-block trunk on the card: one decode_step is one token through the
+// pre-norm -> mixer -> residual-add chain - cuBLAS GEMVs in BF16 with FP32 accumulate, the
+// sibling Mamba-2 / attention / MoE kernels, the final norm, the lm_head GEMV and a greedy
+// argmax - all on the one stream this side hands it.  The bridge (c3_gpu_bridge.{hpp,cu}) is
+// the C++-linkable facade: this file is compiled by the C++ compiler and the engine class
+// only exists under nvcc.
+//
+// What loads where (the plan's split, measured at load, not restated from the plan line):
+//   - the trunk (the embedding table and the untied lm_head, the Mamba-2 and attention
+//     matrices, the shared experts, the router and the norms) as the checkpoint's BF16 bytes
+//     straight to device memory; the vectors the sibling kernels read (the conv weight and
+//     bias, A_log, dt_bias, D, the Mamba norm and the router's selection bias) decode to
+//     FP32 first, where C3GpuTrunkDeviceWeights expects them.  Every tensor's header
+//     validates before the first byte moves, exactly the CPU path's checks;
+//   - all 2944 routed experts as BF16 bytes into the engine's pinned host RAM store
+//     (cudaHostAlloc, about 54.7 GiB for this arch); the VRAM slot pool over it is the LRU
+//     read cache, and a miss streams one expert up on the serve stream.  The engine's
+//     contract is the whole set pinned - the store is sized to every expert at init, so the
+//     load reads all of it before the first decode (the plan line's 64 GiB host budget);
+//   - the KV planes (BF16) and the Mamba-2 states (FP32) are the engine's own allocations,
+//     sized by init, never grown.
+//
+// The resident slot count (the plan's resident_experts) is computed, not guessed: the card's
+// free VRAM after the trunk is up, minus the KV the config sizes, the per-slot states, a
+// scratch and cuBLAS workspace allowance and the plan's 512 MiB reserve, divided by one
+// expert's bytes - and --vram-experts-mb caps that count when given.  0 lands as a startup
+// error through the warmup (every routed-expert step would fail) with the reason in the line.
+//
+// Sampling is greedy only: decode_step returns the argmax token and no logits, so a GEN with
+// temperature > 0 (or top-k/top-p) answers ERR gpu_greedy_only - the CPU references remain
+// the sampling path.  Everything else about a request (the prefill, the slot round-robin and
+// reset, the length cap, EOS, STOP) is the same shape the CPU engine serves; the session's
+// own length cap keeps every write inside the KV planes it sized.
+
+constexpr int kGpuFallBack = -1;  // run_serve_gpu's "serve on the CPU references" return
+constexpr uint64_t kGpuVramReserveBytes = static_cast<uint64_t>(512) << 20;  // the plan's reserve
+constexpr uint64_t kGpuScratchBytes =
+    static_cast<uint64_t>(32) << 20;  // the step's scratch plus the cuBLAS workspace
+constexpr size_t kGpuStageBytes = static_cast<size_t>(16) << 20;  // the pinned H2D stage
+
+// The plan line's one unit is GiB; the pool and the per-expert numbers read better in MiB.
+std::string mib(uint64_t bytes) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.2f MiB", (double)bytes / (1024.0 * 1024.0));
+    return std::string(buf);
+}
+
+// The pinned staging buffer every host->device tensor copy chunks through.  Every
+// cudaMemcpyAsync names the serve stream, and each chunk synchronizes before the next
+// chunk's host memcpy reuses the stage (the copies are in flight between the calls).
+struct GpuUploader {
+    uint8_t* stage = nullptr;
+    size_t stage_bytes = 0;
+    cudaStream_t stream = nullptr;
+
+    GpuUploader() = default;
+    GpuUploader(const GpuUploader&) = delete;
+    GpuUploader& operator=(const GpuUploader&) = delete;
+    ~GpuUploader() { destroy(); }
+
+    bool init(size_t bytes, cudaStream_t s, std::string& err) {
+        stage_bytes = bytes;
+        stream = s;
+        if (cudaHostAlloc((void**)&stage, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            err = "pinning the " + std::to_string(bytes) + "-byte upload stage failed: " +
+                  cudaGetErrorString(cudaGetLastError());
+            stage = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void destroy() {
+        if (stage != nullptr) cudaFreeHost(stage);
+        stage = nullptr;
+    }
+
+    cudaError_t h2d(void* dev, const void* host, size_t bytes) const {
+        const uint8_t* src = static_cast<const uint8_t*>(host);
+        uint8_t* dst = static_cast<uint8_t*>(dev);
+        size_t off = 0;
+        while (off < bytes) {
+            const size_t n = std::min(stage_bytes, bytes - off);
+            std::memcpy(stage, src + off, n);
+            const cudaError_t rc =
+                cudaMemcpyAsync(dst + off, stage, n, cudaMemcpyHostToDevice, stream);
+            if (rc != cudaSuccess) return rc;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return cudaGetLastError();
+            off += n;
+        }
+        return cudaSuccess;
+    }
+};
+
+// The card-side trunk: every buffer is owned here (freed at teardown, after the engine that
+// borrows them); the mirror block arrays are the host side of C3GpuTrunkDeviceWeights.
+struct GpuTrunk {
+    std::vector<void*> owned;                          // the device allocations
+    std::vector<gpu::bridge::BridgeMambaBlock> mamba;  // [num_mamba]
+    std::vector<gpu::bridge::BridgeAttnBlock> attn;    // [num_attention]
+    std::vector<gpu::bridge::BridgeMoeBlock> moe;      // [num_moe]
+    gpu::bridge::BridgeTrunkWeights trunk{};
+    size_t bytes = 0;  // what the trunk holds (the allocations' sum)
+
+    GpuTrunk() = default;
+    GpuTrunk(const GpuTrunk&) = delete;
+    GpuTrunk& operator=(const GpuTrunk&) = delete;
+    ~GpuTrunk() { destroy(); }
+
+    void* alloc(size_t n, std::string& err, const std::string& what) {
+        void* p = nullptr;
+        const cudaError_t rc = cudaMalloc(&p, n);
+        if (rc != cudaSuccess) {
+            err = what + ": device alloc of " + std::to_string(n) + " bytes failed: " +
+                  cudaGetErrorString(rc);
+            return nullptr;
+        }
+        owned.push_back(p);
+        bytes += n;
+        return p;
+    }
+
+    void destroy() {
+        for (void* p : owned) cudaFree(p);
+        owned.clear();
+        mamba.clear();
+        attn.clear();
+        moe.clear();
+        trunk = gpu::bridge::BridgeTrunkWeights{};
+        bytes = 0;
+    }
+};
+
+// ---- the checkpoint side: the CPU path's checks, retargeted at the device uploads ----
+
+const C3TensorInfo* gpu_require_info(WeightSource& src, const std::string& name,
+                                     std::string& err) {
+    std::string e;
+    const C3TensorInfo* t = src.info(name, e);
+    if (!t) {
+        err = e.empty() ? "the checkpoint has no tensor '" + name + "'" : e;
+        return nullptr;
+    }
+    return t;
+}
+
+bool gpu_want_shape(const C3TensorInfo& t, const std::string& name,
+                    std::initializer_list<uint64_t> dims, std::string& err) {
+    bool ok = t.shape.size() == dims.size();
+    {
+        size_t i = 0;
+        for (const uint64_t want : dims)
+            ok = ok && i < t.shape.size() && t.shape[i++] == want;
+    }
+    if (ok) return true;
+    std::string got, want_s;
+    for (const uint64_t g : t.shape) got += (got.empty() ? "" : " x ") + std::to_string(g);
+    for (const uint64_t w : dims) want_s += (want_s.empty() ? "" : " x ") + std::to_string(w);
+    err = "'" + name + "' has shape [" + got + "]; the run needs [" + want_s + "]";
+    return false;
+}
+
+bool gpu_want_fp(const C3TensorInfo& t, const std::string& name, std::string& err) {
+    if (t.dtype == loader::C3SfDType::BF16 || t.dtype == loader::C3SfDType::F32) return true;
+    err = "'" + name + "' is " + t.dtype_name + "; the reader decodes BF16 and F32 only";
+    return false;
+}
+
+// One tensor as FP32 host bytes (the shape check, then the reader's decode).
+bool gpu_load_f32_host(WeightSource& src, const std::string& name,
+                       std::initializer_list<uint64_t> dims, std::vector<float>& out,
+                       std::string& err) {
+    const C3TensorInfo* t = gpu_require_info(src, name, err);
+    if (!t) return false;
+    if (!gpu_want_shape(*t, name, dims, err)) return false;
+    if (!gpu_want_fp(*t, name, err)) return false;
+    if (!src.f32(name, out, err)) {
+        err = "'" + name + "': " + err;
+        return false;
+    }
+    return true;
+}
+
+// One big matrix as the checkpoint's BF16 bytes straight to a device allocation.  BF16 ships
+// as raw bits (the GEMV reads __nv_bfloat16); an F32 tensor converts, round to nearest even,
+// the cache helper's form.
+bool gpu_load_bf16_dev(WeightSource& src, const std::string& name,
+                       std::initializer_list<uint64_t> dims, GpuTrunk& trunk, GpuUploader& up,
+                       const void** dev_out, std::string& err) {
+    const C3TensorInfo* t = gpu_require_info(src, name, err);
+    if (!t) return false;
+    if (!gpu_want_shape(*t, name, dims, err)) return false;
+    if (!gpu_want_fp(*t, name, err)) return false;
+    std::vector<uint8_t> raw;
+    if (!src.bytes(name, raw, err)) {
+        err = "'" + name + "': " + err;
+        return false;
+    }
+    if (t->dtype == loader::C3SfDType::F32) {
+        const size_t n = raw.size() / 4;
+        std::vector<uint8_t> bf(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t h = c3_f32_to_bf16_rne(c3_sf_le_f32(raw.data() + i * 4));
+            bf[i * 2] = static_cast<uint8_t>(h & 0xffu);
+            bf[i * 2 + 1] = static_cast<uint8_t>(h >> 8);
+        }
+        raw.swap(bf);
+    }
+    void* dev = trunk.alloc(raw.size(), err, "'" + name + "'");
+    if (dev == nullptr) return false;
+    const cudaError_t rc = up.h2d(dev, raw.data(), raw.size());
+    if (rc != cudaSuccess) {
+        err = "'" + name + "': the host-to-device copy failed: " + cudaGetErrorString(rc);
+        return false;
+    }
+    *dev_out = dev;
+    return true;
+}
+
+// One vector as FP32 device bytes (the sibling kernels' float* inputs).
+bool gpu_load_f32_dev(WeightSource& src, const std::string& name,
+                      std::initializer_list<uint64_t> dims, GpuTrunk& trunk, GpuUploader& up,
+                      const void** dev_out, std::string& err) {
+    std::vector<float> v;
+    if (!gpu_load_f32_host(src, name, dims, v, err)) return false;
+    void* dev = trunk.alloc(v.size() * sizeof(float), err, "'" + name + "'");
+    if (dev == nullptr) return false;
+    const cudaError_t rc = up.h2d(dev, v.data(), v.size() * sizeof(float));
+    if (rc != cudaSuccess) {
+        err = "'" + name + "': the host-to-device copy failed: " + cudaGetErrorString(rc);
+        return false;
+    }
+    *dev_out = dev;
+    return true;
+}
+
+// ---- the serving engine -------------------------------------------------------
+
+class GpuEngine {
+public:
+    GpuEngine(const C3Config& cfg, int n_slots, long long ctx_asked)
+        : cfg_(cfg), n_slots_(n_slots) {
+        kv_cap_ = ctx_asked < static_cast<long long>(cfg.context_length)
+                      ? static_cast<int>(ctx_asked)
+                      : cfg.context_length;
+        ctx_clamped_ = static_cast<long long>(kv_cap_) < ctx_asked;
+    }
+
+    GpuEngine(const GpuEngine&) = delete;
+    GpuEngine& operator=(const GpuEngine&) = delete;
+    ~GpuEngine() {
+        if (eng_ != nullptr) gpu::bridge::c3_gpu_bridge_destroy(eng_);  // frees the engine's pools and pinned store
+        eng_ = nullptr;
+        trunk_.destroy();  // the trunk's device buffers, after the engine that borrowed them
+        if (stream_ != nullptr) {
+            cudaStreamSynchronize(stream_);
+            cudaStreamDestroy(stream_);
+        }
+    }
+
+    bool loaded() const { return loaded_; }
+
+    // The checkpoint -> the card: validate every header, upload the trunk, size the expert
+    // pool from the free VRAM, init the engine, attach, and fill the pinned expert store.
+    bool load(const std::string& model_dir, double vram_experts_mb, std::string& err) {
+        if (!src_.open(model_dir, err)) {
+            err = model_dir + ": " + err;
+            return false;
+        }
+        if (cudaStreamCreate(&stream_) != cudaSuccess) {
+            err = std::string("cudaStreamCreate: ") + cudaGetErrorString(cudaGetLastError());
+            stream_ = nullptr;
+            return false;
+        }
+        if (!validate_experts(err)) return false;
+        if (!load_trunk(err)) return false;
+        int resident = 0;
+        if (!compute_resident_slots(vram_experts_mb, resident, err)) return false;
+        if (!init_engine(resident, err)) return false;
+        if (!fill_pinned_experts(err)) return false;
+        loaded_ = true;
+        return true;
+    }
+
+    // The protocol's decode step, the CPU engine's shape: the first call of a request
+    // prefills the whole prompt (each decode_step's argmax is discarded but the last one's,
+    // which is the first generated token) and every later call feeds the last generated
+    // token.  Greedy only - the card computes the argmax; there are no logits to sample.
+    bool step(const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
+              std::string& err) {
+        if (!loaded_) {
+            err = "model_not_loaded";
+            return false;
+        }
+        if (req.temperature > 0.0f || req.top_k > 0 || req.top_p < 1.0f) {
+            err = "gpu_greedy_only: the cuda backend's decode_step returns the argmax token and "
+                  "no logits, so temperature/top-k/top-p have no card-side sampler; pass "
+                  "temperature=0 or serve on --backend cpu";
+            return false;
+        }
+        if (generated.empty()) {
+            cur_slot_ = requests_ % n_slots_;
+            ++requests_;
+            if (!reset_slot_(cur_slot_, err)) return false;
+            if (req.prompt.empty()) {  // the parser rejects an empty prompt; belt and braces
+                err = "empty_prompt";
+                return false;
+            }
+            int tok = 0;
+            for (const int tok_in : req.prompt)
+                if (!decode_tok_(cur_slot_, tok_in, tok, err)) return false;
+            next_id = tok;
+            return true;
+        }
+        int tok = 0;
+        if (!decode_tok_(cur_slot_, generated.back(), tok, err)) return false;
+        next_id = tok;
+        return true;
+    }
+
+    // One token (the config's BOS) through the whole trunk on slot 0: the honest form of "the
+    // engine runs" - every mixer family, the routing and the expert streaming, the lm_head and
+    // the argmax.  Leaves slot 0 one token into its KV; a request resets its slot before its
+    // first step.
+    bool warmup(double& ms, int& token, std::string& err) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!reset_slot_(0, err)) return false;
+        int tok = 0;
+        if (!decode_tok_(0, cfg_.bos_token_id, tok, err)) return false;
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        token = tok;
+        return true;
+    }
+
+    // ---- the startup log's numbers ----
+
+    int kv_capacity() const { return kv_cap_; }
+    bool ctx_clamped() const { return ctx_clamped_; }
+    size_t trunk_bytes() const { return trunk_.bytes; }
+    size_t engine_vram_bytes() const { return gpu::bridge::c3_gpu_bridge_vram_bytes(eng_); }
+    size_t engine_pinned_bytes() const { return gpu::bridge::c3_gpu_bridge_pinned_bytes(eng_); }
+    int resident_experts() const { return gpu::bridge::c3_gpu_bridge_resident_experts(eng_); }
+    int total_experts() const { return gpu::bridge::c3_gpu_bridge_total_experts(eng_); }
+    uint64_t pool_bytes() const { return pool_bytes_; }
+    uint64_t kv_bytes() const { return kv_bytes_; }
+    uint64_t state_bytes() const { return state_bytes_; }
+
+private:
+    // Every routed expert's header, before anything allocates: a wrong checkpoint fails
+    // here instead of after the 54.7 GiB pinned store exists.
+    bool validate_experts(std::string& err) {
+        const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t ii = static_cast<uint64_t>(cfg_.moe_intermediate);
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            const BlockSpec& blk = cfg_.blocks[static_cast<size_t>(b)];
+            if (blk.kind != BlockKind::MOE) continue;
+            for (int e = 0; e < cfg_.n_experts; ++e) {
+                const std::string ex = tensor_name(b, ".mixer.experts.") + std::to_string(e);
+                const C3TensorInfo* up = gpu_require_info(src_, ex + ".up_proj.weight", err);
+                if (!up) return false;
+                if (!gpu_want_shape(*up, ex + ".up_proj.weight", {ii, dd}, err)) return false;
+                if (!gpu_want_fp(*up, ex + ".up_proj.weight", err)) return false;
+                const C3TensorInfo* down = gpu_require_info(src_, ex + ".down_proj.weight", err);
+                if (!down) return false;
+                if (!gpu_want_shape(*down, ex + ".down_proj.weight", {dd, ii}, err)) return false;
+                if (!gpu_want_fp(*down, ex + ".down_proj.weight", err)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool load_trunk(std::string& err) {
+        GpuUploader up;
+        if (!up.init(kGpuStageBytes, stream_, err)) return false;
+        const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t vv = static_cast<uint64_t>(cfg_.vocab_size);
+        const uint64_t qd = static_cast<uint64_t>(cfg_.attn_q_dim());
+        const uint64_t kvd = static_cast<uint64_t>(cfg_.attn_kv_dim());
+        const uint64_t ipr = static_cast<uint64_t>(cfg_.mamba_in_proj_rows());
+        const uint64_t di = static_cast<uint64_t>(cfg_.mamba_d_inner());
+        const uint64_t cd = static_cast<uint64_t>(cfg_.mamba_conv_dim());
+        const uint64_t dc = static_cast<uint64_t>(cfg_.mamba_d_conv);
+        const uint64_t nh = static_cast<uint64_t>(cfg_.mamba_n_heads);
+        const uint64_t si = static_cast<uint64_t>(cfg_.shared_expert_intermediate);
+        const void* dev = nullptr;
+
+        if (!gpu_load_bf16_dev(src_, "backbone.embeddings.weight", {vv, dd}, trunk_, up, &dev, err))
+            return false;
+        trunk_.trunk.embed = dev;
+
+        // The 52 block pre-norms, one device buffer, one slice per block (block-major, what
+        // C3GpuTrunkDeviceWeights.block_norms documents).
+        void* norms = trunk_.alloc(static_cast<size_t>(cfg_.num_blocks()) * static_cast<size_t>(dd) *
+                                       sizeof(float),
+                                   err, "the 52 block pre-norms");
+        if (norms == nullptr) return false;
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            std::vector<float> v;
+            if (!gpu_load_f32_host(src_, tensor_name(b, ".norm.weight"), {dd}, v, err)) return false;
+            const cudaError_t rc =
+                up.h2d(static_cast<uint8_t*>(norms) + static_cast<size_t>(b) * static_cast<size_t>(dd) *
+                                                            sizeof(float),
+                       v.data(), v.size() * sizeof(float));
+            if (rc != cudaSuccess) {
+                err = "'" + tensor_name(b, ".norm.weight") + "': the host-to-device copy failed: " +
+                      cudaGetErrorString(rc);
+                return false;
+            }
+        }
+        trunk_.trunk.block_norms = norms;
+
+        if (!gpu_load_f32_dev(src_, "backbone.norm_f.weight", {dd}, trunk_, up, &dev, err))
+            return false;
+        trunk_.trunk.final_norm = dev;
+        if (!gpu_load_bf16_dev(src_, "lm_head.weight", {vv, dd}, trunk_, up, &dev, err))
+            return false;
+        trunk_.trunk.lm_head = dev;
+
+        trunk_.mamba.assign(static_cast<size_t>(cfg_.num_mamba), gpu::bridge::BridgeMambaBlock{});
+        trunk_.attn.assign(static_cast<size_t>(cfg_.num_attention), gpu::bridge::BridgeAttnBlock{});
+        trunk_.moe.assign(static_cast<size_t>(cfg_.num_moe), gpu::bridge::BridgeMoeBlock{});
+        moe_block_of_idx_.assign(static_cast<size_t>(cfg_.num_moe), -1);
+
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            const BlockSpec& blk = cfg_.blocks[static_cast<size_t>(b)];
+            switch (blk.kind) {
+            case BlockKind::MAMBA2: {
+                gpu::bridge::BridgeMambaBlock& m = trunk_.mamba[static_cast<size_t>(blk.mamba_idx)];
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.in_proj.weight"), {ipr, dd},
+                                       trunk_, up, &m.in_proj, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.conv1d.weight"), {cd, 1, dc},
+                                      trunk_, up, &m.conv_weight, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.conv1d.bias"), {cd}, trunk_, up,
+                                      &m.conv_bias, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.A_log"), {nh}, trunk_, up,
+                                      &m.a_log, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.dt_bias"), {nh}, trunk_, up,
+                                      &m.dt_bias, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.D"), {nh}, trunk_, up, &m.d_skip, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.norm.weight"), {di}, trunk_, up,
+                                      &m.norm_weight, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.out_proj.weight"), {dd, di},
+                                       trunk_, up, &m.out_proj, err))
+                    return false;
+                break;
+            }
+            case BlockKind::ATTENTION: {
+                gpu::bridge::BridgeAttnBlock& a = trunk_.attn[static_cast<size_t>(blk.attn_idx)];
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.q_proj.weight"), {qd, dd},
+                                       trunk_, up, &a.wq, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.k_proj.weight"), {kvd, dd},
+                                       trunk_, up, &a.wk, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.v_proj.weight"), {kvd, dd},
+                                       trunk_, up, &a.wv, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.o_proj.weight"), {dd, qd},
+                                       trunk_, up, &a.wo, err))
+                    return false;
+                break;
+            }
+            case BlockKind::MOE: {
+                gpu::bridge::BridgeMoeBlock& e = trunk_.moe[static_cast<size_t>(blk.moe_idx)];
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.gate.weight"),
+                                       {static_cast<uint64_t>(cfg_.n_experts), dd}, trunk_, up,
+                                       &e.gate, err))
+                    return false;
+                if (!gpu_load_f32_dev(src_, tensor_name(b, ".mixer.gate.e_score_correction_bias"),
+                                      {static_cast<uint64_t>(cfg_.n_experts)}, trunk_, up,
+                                      &e.e_score_correction_bias, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.shared_experts.up_proj.weight"),
+                                       {si, dd}, trunk_, up, &e.shared_up, err))
+                    return false;
+                if (!gpu_load_bf16_dev(src_, tensor_name(b, ".mixer.shared_experts.down_proj.weight"),
+                                       {dd, si}, trunk_, up, &e.shared_down, err))
+                    return false;
+                moe_block_of_idx_[static_cast<size_t>(blk.moe_idx)] = b;
+                break;
+            }
+            }
+        }
+
+        trunk_.trunk.mamba = trunk_.mamba.data();
+        trunk_.trunk.attn = trunk_.attn.data();
+        trunk_.trunk.moe = trunk_.moe.data();
+        return true;
+    }
+
+    // The expert pool: the card's free VRAM after the trunk is up, minus the KV planes the
+    // config sizes, the per-slot Mamba-2 states, the scratch/workspace allowance and the
+    // plan's reserve, in whole experts - the plan's resident_experts, measured where it can
+    // be.  --vram-experts-mb caps the count when given (0 empties the pool).
+    bool compute_resident_slots(double vram_experts_mb, int& resident, std::string& err) {
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t rc = cudaMemGetInfo(&free_b, &total_b);
+        if (rc != cudaSuccess) {
+            err = std::string("cudaMemGetInfo: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        expert_bytes_ = gpu::c3_gpu_routed_expert_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+        kv_bytes_ = c3plan::KV_BYTES_PER_TOKEN * static_cast<uint64_t>(kv_cap_) *
+                    static_cast<uint64_t>(n_slots_);
+        state_bytes_ = c3plan::MAMBA2_STATE_BYTES_PER_SLOT * static_cast<uint64_t>(n_slots_);
+        const uint64_t fixed = static_cast<uint64_t>(trunk_.bytes) + kv_bytes_ + state_bytes_ +
+                               kGpuScratchBytes + kGpuVramReserveBytes;
+        uint64_t room = 0;
+        if (static_cast<uint64_t>(free_b) > fixed) room = static_cast<uint64_t>(free_b) - fixed;
+        const uint64_t int_max = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        uint64_t slots = room / expert_bytes_;
+        if (slots > int_max) slots = int_max;
+        int count = static_cast<int>(slots);
+        const int total = cfg_.num_moe * cfg_.n_experts;
+        if (count > total) count = total;
+        if (vram_experts_mb >= 0.0) {
+            const uint64_t budget = static_cast<uint64_t>(vram_experts_mb * 1024.0 * 1024.0);
+            const int by_budget = static_cast<int>(std::min<uint64_t>(budget / expert_bytes_, int_max));
+            if (by_budget < count) count = by_budget;
+        }
+        resident = count;
+        pool_bytes_ = static_cast<uint64_t>(count) * expert_bytes_;
+        return true;
+    }
+
+    bool init_engine(int resident, std::string& err) {
+        gpu::C3GpuConfig gcfg;
+        gcfg.n_slots = n_slots_;
+        gcfg.kv_capacity = kv_cap_;
+        gcfg.block_kinds.reserve(static_cast<size_t>(cfg_.num_blocks()));
+        for (const BlockSpec& b : cfg_.blocks) gcfg.block_kinds.push_back(b.kind);
+        std::string gerr;
+        eng_ = gpu::bridge::c3_gpu_bridge_init(gcfg, resident, stream_, gerr);
+        if (eng_ == nullptr) {
+            err = "the gpu engine: " + gerr;
+            return false;
+        }
+        gpu::bridge::c3_gpu_bridge_attach_weights(eng_, trunk_.trunk);
+        return true;
+    }
+
+    // One routed expert matrix (up or down) into the pinned store slot the engine handed
+    // out: BF16 ships as raw bits, an F32 tensor converts, round to nearest even.
+    bool copy_expert_matrix(const std::string& name, size_t elems, uint8_t* dst,
+                            std::vector<uint8_t>& buf, std::string& err) {
+        if (!src_.bytes(name, buf, err)) {
+            err = "'" + name + "': " + err;
+            return false;
+        }
+        if (buf.size() == elems * 2u) {
+            std::memcpy(dst, buf.data(), buf.size());
+            return true;
+        }
+        if (buf.size() == elems * 4u) {
+            for (size_t i = 0; i < elems; ++i) {
+                const uint16_t h = c3_f32_to_bf16_rne(c3_sf_le_f32(buf.data() + i * 4));
+                dst[i * 2] = static_cast<uint8_t>(h & 0xffu);
+                dst[i * 2 + 1] = static_cast<uint8_t>(h >> 8);
+            }
+            return true;
+        }
+        err = "'" + name + "': " + std::to_string(buf.size()) + " bytes is neither " +
+              std::to_string(elems * 2u) + " (BF16) nor " + std::to_string(elems * 4u) + " (F32)";
+        return false;
+    }
+
+    // The whole routed set, byte by byte, into the pinned store: up first, then down, the
+    // layout c3_gpu_routed_expert_bytes documents and decode_step's offsets assume.
+    bool fill_pinned_experts(std::string& err) {
+        const size_t expert_bytes = gpu::bridge::c3_gpu_bridge_expert_bytes(eng_);
+        const size_t up_bytes =
+            static_cast<size_t>(cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden_size) * 2u;
+        const size_t up_elems =
+            static_cast<size_t>(cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden_size);
+        if (expert_bytes != up_bytes * 2u) {
+            err = "the pinned expert store: one expert is " + std::to_string(expert_bytes) +
+                  " bytes, not the " + std::to_string(up_bytes * 2u) + " the geometry says";
+            return false;
+        }
+        std::vector<uint8_t> buf;
+        for (int m = 0; m < cfg_.num_moe; ++m) {
+            const int b = moe_block_of_idx_[static_cast<size_t>(m)];
+            for (int e = 0; e < cfg_.n_experts; ++e) {
+                const int gid = gpu::c3_gpu_expert_gid(m, e, cfg_.n_experts);
+                uint8_t* dst = gpu::bridge::c3_gpu_bridge_pinned_expert_bytes(eng_, gid);
+                if (dst == nullptr) {
+                    err = "the pinned expert store: gid " + std::to_string(gid) + " is out of range";
+                    return false;
+                }
+                const std::string ex = tensor_name(b, ".mixer.experts.") + std::to_string(e);
+                if (!copy_expert_matrix(ex + ".up_proj.weight", up_elems, dst, buf, err))
+                    return false;
+                if (!copy_expert_matrix(ex + ".down_proj.weight", up_elems, dst + up_bytes, buf, err))
+                    return false;
+            }
+            if ((m + 1) % 8 == 0 || m + 1 == cfg_.num_moe) {
+                char buf2[96];
+                std::snprintf(buf2, sizeof buf2, "gpu: pinned experts %d/%d",
+                              (m + 1) * cfg_.n_experts, cfg_.num_moe * cfg_.n_experts);
+                log_line(buf2);
+            }
+        }
+        return true;
+    }
+
+    bool reset_slot_(int slot, std::string& err) {
+        const int rc = gpu::bridge::c3_gpu_bridge_reset_slot(eng_, slot, stream_);
+        if (rc != 0) {
+            err = "gpu reset_slot: " + std::string(cudaGetErrorString(static_cast<cudaError_t>(rc)));
+            return false;
+        }
+        return true;
+    }
+
+    bool decode_tok_(int slot, int token, int& out, std::string& err) {
+        if (token < 0 || static_cast<long long>(token) >= static_cast<long long>(cfg_.vocab_size)) {
+            err = "token_out_of_range";
+            return false;
+        }
+        if (gpu::bridge::c3_gpu_bridge_kv_pos(eng_, slot) >= kv_cap_) {
+            err = "gpu decode_step: the slot's KV planes are full";
+            return false;
+        }
+        const int rc = gpu::bridge::c3_gpu_bridge_decode_step(eng_, slot, token, &out, stream_);
+        if (rc != 0) {
+            err = std::string("gpu decode_step: ") + cudaGetErrorString(static_cast<cudaError_t>(rc));
+            if (resident_experts() == 0)
+                err += " (the VRAM expert pool is empty: --vram-experts-mb 0 leaves no slot for a "
+                       "routed expert)";
+            return false;
+        }
+        return true;
+    }
+
+    // ---- state ----
+
+    C3Config cfg_;
+    int n_slots_ = 1;
+    int kv_cap_ = 131072;          // the arch's context_length, or --ctx when smaller
+    bool ctx_clamped_ = false;
+
+    WeightSource src_;
+    cudaStream_t stream_ = nullptr;
+    gpu::bridge::C3GpuBridge eng_ = nullptr;  // owns the engine's pools and pinned store
+    GpuTrunk trunk_;                          // owns the trunk's device buffers and the mirrors
+    std::vector<int> moe_block_of_idx_;       // moe_idx -> block number (the HF names need it)
+
+    uint64_t expert_bytes_ = 0;
+    uint64_t kv_bytes_ = 0;
+    uint64_t state_bytes_ = 0;
+    uint64_t pool_bytes_ = 0;
+
+    // the request in flight
+    int cur_slot_ = 0;
+    int requests_ = 0;
+    bool loaded_ = false;
+};
+
+// The cuda serve path: the card check, the engine load, the warmup decode, then the same
+// protocol loop the CPU path serves.  Returns the session's exit code, or kGpuFallBack when
+// --cpu-fallback asked to serve the CPU references instead of dying on a failed start.
+int run_serve_gpu(const Args& a, const C3Config& cfg) {
+    const auto gpu_fail = [](const std::string& why, bool fallback) -> int {
+        if (fallback) {
+            log_line("gpu: " + why + "; --cpu-fallback: serving on the CPU references");
+            return kGpuFallBack;
+        }
+        die("backend cuda: " + why);
+    };
+
+    int devices = 0;
+    const cudaError_t drc = cudaGetDeviceCount(&devices);
+    if (drc != cudaSuccess)
+        return gpu_fail(std::string("no CUDA device count: ") + cudaGetErrorString(drc),
+                        a.cpu_fallback);
+    if (devices < 1)
+        return gpu_fail("no CUDA device visible", a.cpu_fallback);
+
+    {
+        int major = 0, minor = 0;
+        size_t free_b = 0, total_b = 0;
+        (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        (void)cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "gpu: device 0: cc %d.%d, %.2f GiB free of %.2f GiB",
+                      major, minor, (double)free_b / (1024.0 * 1024.0 * 1024.0),
+                      (double)total_b / (1024.0 * 1024.0 * 1024.0));
+        log_line(buf);
+    }
+
+    GpuEngine engine(cfg, a.slots, a.ctx);
+    if (engine.ctx_clamped())
+        log_line("gpu: --ctx " + std::to_string(a.ctx) + " is past the arch's context_length " +
+                 std::to_string(cfg.context_length) + ": the card-side KV planes size to " +
+                 std::to_string(engine.kv_capacity()) + " and the session caps every request there");
+    std::string err;
+    if (!a.model_dir.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!engine.load(a.model_dir, a.vram_experts_mb, err))
+            return gpu_fail("the engine start failed: " + err, a.cpu_fallback);
+        const double secs =
+            std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t0)
+                .count();
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "gpu: trunk uploaded: %.2f GiB in %.1fs",
+                          (double)engine.trunk_bytes() / (1024.0 * 1024.0 * 1024.0), secs);
+            log_line(buf);
+        }
+        {
+            char buf[192];
+            std::snprintf(buf, sizeof buf,
+                          "gpu: engine init ok: %.2f GiB device buffers (the step scratch, the KV "
+                          "planes %.2f GiB, the Mamba-2 states %.2f GiB, the expert pool %.2f GiB), "
+                          "%.2f GiB pinned host RAM",
+                          (double)engine.engine_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                          (double)engine.kv_bytes() / (1024.0 * 1024.0 * 1024.0),
+                          (double)engine.state_bytes() / (1024.0 * 1024.0 * 1024.0),
+                          (double)engine.pool_bytes() / (1024.0 * 1024.0 * 1024.0),
+                          (double)engine.engine_pinned_bytes() / (1024.0 * 1024.0 * 1024.0));
+            log_line(buf);
+        }
+        {
+            char buf[256];
+            std::snprintf(buf, sizeof buf,
+                          "gpu: resident_experts=%d/%d (pool %s = %d slots x %s; the pinned host store "
+                          "holds all %d, a miss streams one expert up on the serve stream)",
+                          engine.resident_experts(), engine.total_experts(),
+                          mib(engine.pool_bytes()).c_str(), engine.resident_experts(),
+                          mib(gpu::c3_gpu_routed_expert_bytes(cfg.hidden_size, cfg.moe_intermediate))
+                              .c_str(),
+                          engine.total_experts());
+            log_line(buf);
+        }
+        if (a.expert_cache_mb != kDefaultExpertCacheMb)
+            log_line("gpu: --expert-cache-mb sizes the cpu backend's FP32 streaming cache and does "
+                     "not apply here: the cuda backend pins the whole routed set and --vram-experts-mb "
+                     "caps the VRAM residency");
+
+        double ms = 0.0;
+        int token = 0;
+        if (!engine.warmup(ms, token, err))
+            return gpu_fail("the warmup decode failed: " + err, a.cpu_fallback);
+        {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "gpu: warmup decode (slot 0, 1 token) in %.1f ms -> token %d",
+                          ms, token);
+            log_line(buf);
+        }
+    } else {
+        log_line("no --model-dir: the GPU engine is not started (init needs the weights; the pinned "
+                 "expert store alone is the whole routed set); GEN answers ERR model_not_loaded");
+    }
+    log_line("gpu: decode_step samples greedy (argmax); a GEN with temperature > 0 answers ERR "
+             "gpu_greedy_only");
+
+    c3serve::C3SessionOptions opts;
+    opts.engine_name = "strata-cascade3-0";
+    opts.arch = "nemotron_h_moe";
+    opts.backend = "cuda";  // what computes
+    opts.max_ctx = engine.kv_capacity();
+    opts.eos_token_ids = cfg.eos_token_ids;
+    opts.extra_info.push_back("blocks=" + std::to_string(cfg.num_blocks()));
+    opts.extra_info.push_back("vocab=" + std::to_string(cfg.vocab_size));
+    opts.extra_info.push_back("slots=" + std::to_string(a.slots));
+    opts.extra_info.push_back(std::string("weights=") + (engine.loaded() ? "loaded" : "unloaded"));
+    opts.extra_info.push_back(std::string("gpu=") +
+                              (engine.loaded() ? "cublas-bf16" : "none"));
+
+    c3serve::C3ServeSession session(
+        std::cin, std::cout, opts,
+        [&engine](const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
+                  std::string& err) { return engine.step(req, generated, next_id, err); });
+    return session.run();
+}
+
+#endif  // STRATA_CASCADE3_HAS_GPU_ENGINE
 
 // ---- the plan-only mode -------------------------------------------------------
 
@@ -1182,38 +2034,22 @@ int run_plan_only(const Args& a) {
     return 0;
 }
 
-// ---- main ---------------------------------------------------------------------
+// ---- the cpu serve path -------------------------------------------------------
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    const Args a = parse_args(argc, argv);
-
-    C3Config cfg;
-    std::string err;
-    if (!make_default_c3_config(cfg, err)) die("the config: " + err);
-    // The planner restates the arch's constants; if they drift from the config's, the plan no
-    // longer describes the model the config parses (the e2e test checks the same pairs).
-    if (c3plan::NUM_BLOCKS != cfg.num_blocks() || c3plan::NUM_MAMBA != cfg.num_mamba ||
-        c3plan::NUM_ATTENTION != cfg.num_attention || c3plan::NUM_MOE != cfg.num_moe ||
-        c3plan::HIDDEN_SIZE != cfg.hidden_size || c3plan::VOCAB_SIZE != cfg.vocab_size ||
-        c3plan::MAMBA2_STATE_BYTES_PER_SLOT != cfg.mamba2_state_bytes_per_slot() ||
-        c3plan::KV_BYTES_PER_TOKEN != cfg.kv_bytes_per_token())
-        die("the planner's constants disagree with the config's");
-
-    if (a.plan_only) return run_plan_only(a);
-
-    // ---- --serve ----
-
-    std::printf("%s\n", plan_line(a).c_str());
-    std::fflush(stdout);
-
-    // The backend: what the binary reaches for, and the honest lines about what it found.
-    // The compute path is the CPU references either way in this version; INFO reports that.
+// The CPU references' serve path, unchanged from the pre-engine binary: the FP32 trunk, the
+// streaming routed-expert LRU cache, the probe diagnostics on a CUDA build without the
+// engine.  gpu_field_in presets the gpu= INFO field when a failed cuda start fell back here
+// (the reason is already logged; no second probe runs).
+int run_serve_cpu(const Args& a, const C3Config& cfg, const std::string& gpu_field_in = "") {
+    // gpu_field_in presets the field when a failed cuda start fell back here ("none": the GPU
+    // part does nothing, and the reason is already logged); without it the field starts at
+    // "none" and a CUDA build's probe replaces it.
     std::string gpu_field = "none";
+    const bool fell_back = !gpu_field_in.empty();
+    if (fell_back) gpu_field = gpu_field_in;
     const std::string want = a.backend.empty() ? (kCompiledWithCuda ? "cuda" : "cpu") : a.backend;
-    if (want == "cuda") {
-#if C3_MAIN_WITH_CUDA
+    if (want == "cuda" && !fell_back) {
+#if C3_MAIN_WITH_CUDA && !defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
         gpu_field = backend_diagnostics();
 #else
         log_line("gpu: --backend cuda asked, but this binary was compiled without the CUDA "
@@ -1224,6 +2060,7 @@ int main(int argc, char** argv) {
     CpuEngine engine(cfg, a.slots, a.ctx, a.expert_cache_mb);
     if (!a.model_dir.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
+        std::string err;
         if (!engine.load(a.model_dir, err)) die("the checkpoint: " + err);
         const double secs =
             std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t0)
@@ -1254,4 +2091,50 @@ int main(int argc, char** argv) {
         [&engine](const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
                   std::string& err) { return engine.step(req, generated, next_id, err); });
     return session.run();
+}
+
+// ---- main ---------------------------------------------------------------------
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const Args a = parse_args(argc, argv);
+
+    C3Config cfg;
+    std::string err;
+    if (!make_default_c3_config(cfg, err)) die("the config: " + err);
+    // The planner restates the arch's constants; if they drift from the config's, the plan no
+    // longer describes the model the config parses (the e2e test checks the same pairs).
+    if (c3plan::NUM_BLOCKS != cfg.num_blocks() || c3plan::NUM_MAMBA != cfg.num_mamba ||
+        c3plan::NUM_ATTENTION != cfg.num_attention || c3plan::NUM_MOE != cfg.num_moe ||
+        c3plan::HIDDEN_SIZE != cfg.hidden_size || c3plan::VOCAB_SIZE != cfg.vocab_size ||
+        c3plan::MAMBA2_STATE_BYTES_PER_SLOT != cfg.mamba2_state_bytes_per_slot() ||
+        c3plan::KV_BYTES_PER_TOKEN != cfg.kv_bytes_per_token())
+        die("the planner's constants disagree with the config's");
+
+    if (a.plan_only) return run_plan_only(a);
+
+    // ---- --serve ----
+
+    std::printf("%s\n", plan_line(a).c_str());
+    std::fflush(stdout);
+
+    // The backend: what the binary reaches for.  With the GPU engine linked (the gpu/
+    // directory, STRATA_CASCADE3_HAS_GPU_ENGINE), --backend cuda runs it - a real BF16/
+    // cuBLAS decode_step on the card - or, on --cpu-fallback, hands the serve to the CPU
+    // references below with the gpu= field at "none" (the GPU part did nothing, and the
+    // failure's reason is already logged); without the engine the CPU path keeps the
+    // probe-only backend.
+#if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
+    const std::string want = a.backend.empty() ? (kCompiledWithCuda ? "cuda" : "cpu") : a.backend;
+    std::string gpu_field_carry;
+    if (want == "cuda") {
+        const int rc = run_serve_gpu(a, cfg);
+        if (rc != kGpuFallBack) return rc;
+        gpu_field_carry = "none";
+    }
+    return run_serve_cpu(a, cfg, gpu_field_carry);
+#else
+    return run_serve_cpu(a, cfg);
+#endif
 }
