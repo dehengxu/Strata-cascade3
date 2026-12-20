@@ -45,6 +45,17 @@ add_subdirectory(runtime)
 add_executable(c3_e2e_test c3_e2e_test.cpp)
 target_include_directories(c3_e2e_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The real-weights parity check: a real checkpoint's BF16 shards + Step 1 reference .npy files in, a
+# per-layer hidden-state and logits comparison out.  A tool, not a test: it needs files on disk (no
+# model and no references exist in CI), so it registers no ctest entry and the eight tests above stay
+# untouched.  Built whenever this tree is configured; see the header of c3_parity_check.cpp for the
+# CLI, the file conventions and the memory model.
+add_executable(c3_parity_check c3_parity_check.cpp)
+target_include_directories(c3_parity_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(c3_parity_check PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME c3_config_test COMMAND c3_config_test)
