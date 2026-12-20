@@ -115,12 +115,22 @@ Known gaps, left on purpose or not closed yet:
   client or a download program started as a process.
 - The server on the scripted test engine (`--engine mock`) loads no model, and its config is not judged by family.
   The release's own smoke test needs that. An image generation section in such a config is still refused.
-- Some of upstream's words still name other models: the `--help` texts of `setup.py` and `strata launch`, one line
-  of the Terminal's "build of your own" screen, and prose in the shipped guides. The bake rewrites the example
-  commands and four option rows of `docs/TERMINAL_LAUNCH.md` and stops on any `--family` command for another model;
-  other prose is not checked.
-- On a PC, setup's first step still judges RAM by the main engine's sizes ("the smallest model needs about 32 GB").
-  Inkling-2-Mini's smallest build, SQ-10, is 10.47 GB. `strata launch --plan` gives the true answer for this release.
+- Some of upstream's words still name other models, or speak for the main engine: the `--help` texts of `setup.py`
+  and `strata launch`, one line of the Terminal's "build of your own" screen, setup's warning on an ARM64 Linux PC
+  (the train builds no Terminal for one), and parts of the shipped launch guide (the sizes of the draft layer and
+  the picture reader, the Tuning and Advanced steps). The bake rewrites the guide's example commands and the option
+  rows that named other models, and stops on any `--family` command for another model; other prose is not checked.
+- On a PC with an NVIDIA or AMD card, setup's first step judges RAM by the main engine's smallest size (32 GB).
+  That is upstream's flow and it is kept. A Wolf Terminal says whose figure it is and points to
+  `strata launch --plan`. Inkling-2-Mini's smallest build, SQ-10, is 10.47 GB. Below upstream's figure, `--yes`
+  alone stops, and `--model NAME --yes` goes on.
+- `strata launch --plan` with no size named picks one model of the release, Inkling-2-Mini first. To have
+  NemoChonk judged, name it: `--family nemochonk --model Ultra`.
+- When the installed engine is for another make of graphics card, upstream's sentence says "download the AMD
+  version from" the releases page. A Wolf Terminal names the Wolf release's page there, but that page holds no
+  package per card: run the installer again, and the Terminal fetches the engine for the card.
+- A stop that the train adds in `setup.py` prints one line and exits. With `--output jsonl` it sends no error
+  event, except the stop for a setup that names no model.
 - An Inkling run config that names the main engine program is refused. Upstream would repair it. Run setup again.
 
 ## Making a release
@@ -261,9 +271,11 @@ Wolf-specific is one of these:
 - the package's data files: every file of `terminal/data` needs a ruling in `wolf.json`, to keep it, remove it or
   switch it. The Qwen-derived files are removed (`experimental-speed-projection/`, the `expert-profile*.bin` and
   `draft_vocab*.bin` files, `qwen4_strp_ranks.bin`). A file with no ruling stops the bake;
-- the example commands and four option rows of `docs/TERMINAL_LAUNCH.md` and the example in `strata install --help`,
-  rewritten for the train's models (`package.replace` in `wolf.json`: each old text must be in its file exactly
-  once).
+- the example commands and option rows of `docs/TERMINAL_LAUNCH.md` that named other models, and the example in
+  `strata install --help`, rewritten for the train's models (`package.replace` in `wolf.json`: each old text must
+  be in its file exactly once, and a Python file must still compile afterwards);
+- the releases page a Terminal names (`RELEASES_URL` in `strata_control/engine_component.py`): the Wolf release's
+  own page, not the repository's whole list, where the other train's installers come first.
 
 The bake reads every place it edits first, and stops without writing when one has changed. A bake of a checkout
 that is already baked is an error.
@@ -274,8 +286,9 @@ What stops by itself, so no release is published:
 
 - a function or a literal that a hook or the bake depends on was renamed or moved: the bake or the self-test fails;
 - a new file in `terminal/data` with no ruling: the bake stops;
-- an example command in the launch guide was reworded, or a new `--family` command for another model appeared in a
-  shipped guide: the bake stops;
+- a guide line the bake rewrites was reworded, or a new `--family` command for another model appeared in a shipped
+  guide: the bake stops;
+- the line that names the releases page moved, or a second one appeared: the bake stops;
 - a new reader of the feed that names no channel, in a file the bake touches: the bake stops.
 
 What needs a person:
@@ -299,8 +312,8 @@ After each sync: run the three test files, then a rehearsal, and read the rehear
 
 Checked on an M2 MacBook (macOS arm64, Python 3.15.2) on 2026-12-20, in a scratch copy with the network blocked:
 
-- The three test files pass: 92 tests of the policy, 125 of the release tool and the workflow, 29 end to end. With
-  the repository's workflow, acquisition, debugger, key and config checks beside them the run was 287 passed and 2
+- The three test files pass: 95 tests of the policy, 129 of the release tool and the workflow, 30 end to end. With
+  the repository's workflow, acquisition, debugger, key and config checks beside them the run was 295 passed and 2
   skipped (the two skips are upstream's on a Mac).
 - Inside those tests: a real `bake --train wolf` of a copy of the tree with a throwaway key; the self-test in that
   copy and again inside a packed Control archive; `carry`, `build-feed --channel wolf`, `verify-feed`, the audit and
@@ -309,16 +322,23 @@ Checked on an M2 MacBook (macOS arm64, Python 3.15.2) on 2026-12-20, in a scratc
 - The publishing steps of the workflow, run as shell text against a stand-in for `gh`.
 - A bake without `--train` gives the same bytes as before this change (compared with the tool of the commit before).
 - The Wolf Python files compile under Python 3.9.
-- The three test files also pass on a copy of the tree turned to Windows line ends.
 - Small deliberate breaks of the guards were tried in scratch copies. Each one was noticed by a test.
+
+Checked on GitHub on 2026-12-20:
+
+- **One rehearsal passed**, on Linux x86_64 with Python 3.12, from a branch `wolf-release/...`. It ran the three
+  test files, baked the checkout, ran the self-test, built a real Terminal package (94 MB) and smoke-tested it,
+  packed it, fetched upstream's live v0.2.35 feed, carried the two engine shapes, signed with a throwaway key,
+  passed the audit, and the packed Terminal accepted the feed.
+- The repository's own checks ran the three test files on Linux and on Windows. The first run found three faults,
+  now fixed: the policy module named a model host in its self-test, which an upstream test forbids for a module
+  the running Terminal loads; and two tests did not hold on Windows.
 
 Not checked yet:
 
-- The workflow has never made a release on GitHub. A rehearsal does not reach the publishing steps, so the first
-  release is their first real run.
-- Nothing ran on Linux or on Windows, or under Python 3.12, which the workflow's test job uses.
-- No real Terminal package was built on the laptop. The tests lay the package out by the packaging tool's own
-  tables, without the bundled interpreter.
+- No Wolf release has been published. A rehearsal does not reach the publishing steps, so the first release is
+  their first real run. Watch it.
+- The macOS build of the workflow has not run. A rehearsal builds for Linux unless it is asked for the Mac.
 - No Wolf Terminal has been installed or used on a real machine, on Linux or on a Mac.
 - The carried Mac engines for the two shapes are upstream's packages; the fork has not run them.
 - No model has been downloaded or served by a Wolf Terminal.

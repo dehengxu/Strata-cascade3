@@ -73,7 +73,7 @@ The first build passed 176 tests. Then six reviewers went over it with one instr
 
 ## What the fixes changed
 
-Fixing them took two rounds, each followed by a reader who had not written the fix. The first round closed the 59 and its reader found about a dozen smaller gaps. The second round closed those.
+Fixing them took three rounds, each followed by a reader who had not written the fix. The first round closed the 59 and its reader found about a dozen smaller gaps. The second closed those. The third was about words: sentences in the shipped guide and in setup that were true for Qwen and not for these two models.
 
 - **More hooks, and they check themselves.** The one-line hooks went from 9 files to 15. Each hook now names the upstream functions it changes, so a renamed function fails the bake instead of passing quietly.
 - **The gate runs twice.** Once in the baked checkout and once inside the packed archive. The audit also opens each archive and looks for every hook line, the policy file and the data files.
@@ -82,22 +82,27 @@ Fixing them took two rounds, each followed by a reader who had not written the f
 - **The publishing steps have a test.** They run against a stand-in for `gh`: first release, a failed upload, a tag pushed twice, a refused tag move.
 - **Every action is pinned to a commit id.** I checked the four ids against GitHub.
 
-The second reader's finds were small but real. A server on the scripted test engine still accepted a config with a picture model's section. `setup.py --check` on a PC still listed the 22 Qwen sizes. One test could not fail on the thing it was named for. That last kind is the one worth remembering: both rounds tried small deliberate breaks of the guards, and a guard that no test notices is not yet a guard.
+The second reader's finds were small but real. A server on the scripted test engine still accepted a config with a picture model's section. `setup.py --check` on a PC still listed the 22 Qwen sizes. One test could not fail on the thing it was named for. That last kind is the one worth remembering: the rounds tried small deliberate breaks of the guards, and a guard that no test notices is not yet a guard.
 
 ## What was checked, and what was not
 
 Checked on an M2 MacBook (macOS arm64, Python 3.15), in a scratch copy with the network blocked:
 
-- **The tests.** 92 for the policy, 125 for the release tool and the workflow, 29 end to end. With the repository's own workflow and download checks beside them: 287 passed, 2 skipped.
+- **The tests.** 95 for the policy, 129 for the release tool and the workflow, 30 end to end. With the repository's own workflow and download checks beside them: 295 passed, 2 skipped.
 - **A real bake, inside those tests.** A copy of the tree is baked with a throwaway key. The self-test passes in it and again inside the packed archive. Upstream's saved v0.2.35 feed is carried, signed, verified and audited.
 - **The real programs.** Setup, the `strata` command, the server on its scripted engine and the MCP server are started in the baked copy and asked for other models. They refuse.
 - **No drift for the other train.** A bake without `--train` gives the same bytes as the tool did before this change.
 
+Then the pull request went up, and GitHub ran what the laptop could not:
+
+- **A rehearsal passed on the first try.** On Linux with Python 3.12 it ran the tests, baked the checkout, built a real 94 MB Terminal and smoke-tested it, fetched upstream's live feed, carried the two engine shapes, signed with a throwaway key and passed the audit.
+- **The repository's wider checks found three faults.** I had run my own three test files on the laptop, not the whole check. An upstream test forbids model-host names in any module the running Terminal loads, and my self-test spelled out the hub's address; it now takes it from upstream's own constant. Two of my tests did not hold on Windows: one compared paths without allowing for backslashes, one parsed an expression too deep for Python there. The project's rule is to run the whole check before a merge, not the folder you changed. This is why.
+
 Not checked yet, and the docs say so:
 
-- **The workflow has never run on GitHub.** A rehearsal is its first run there, and a rehearsal does not reach the publishing steps. The first real release is their first run. Watch it.
+- **No Wolf release has been published.** A rehearsal does not reach the publishing steps. The first real release is their first run. Watch it.
 - **No Wolf Terminal has been installed or used on a real machine.** No model has been downloaded or served by one.
-- **Nothing ran on Linux or Windows.** The release's own test job will be the first Linux run of these tests.
+- **The macOS build of the workflow has not run.**
 - **The key lock is a setting nobody can test from the repository.** If the environment is not limited to Wolf tags, any branch can read the key.
 
 Some of upstream's words still name other models: help texts, and prose in the shipped guide. Those are words, not weights, and the guide's commands are rewritten. But a careful reader will find them, so the docs list them.
