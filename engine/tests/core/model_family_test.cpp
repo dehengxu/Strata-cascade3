@@ -209,6 +209,19 @@ int main(int argc, char** argv) {
                   strata::model_family_from_arch("qwen35moe") == ModelFamily::Qwen35Moe &&
                   strata::model_family_from_arch("llama") == ModelFamily::Unknown,
               "the existing families map as before");
+        check(strata::model_family_from_arch("nemotron_h_moe") == ModelFamily::NemotronHMoe &&
+                  strata::model_family_from_arch("nemotron_h") == ModelFamily::NemotronHMoe,
+              "Nemotron-H's architecture names (nemotron_h_moe, nemotron_h) map to NemotronHMoe");
+        check(std::string(strata::model_family_title(ModelFamily::NemotronHMoe)) == "Nemotron-H / Cascade-3-30B-A3B" &&
+                  std::string(strata::model_family_arch(ModelFamily::NemotronHMoe)) == "nemotron_h_moe" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::NemotronHMoe)) == ModelFamily::NemotronHMoe,
+              "NemotronHMoe: title and arch round trip (it has its own engine tree, src/cascade3)");
+        check(!strata::model_family_runs(ModelFamily::NemotronHMoe),
+              "NemotronHMoe is not a family of Flash-Next's engine path");
+        const std::string nemotron_refusal = strata::model_family_not_supported(ModelFamily::NemotronHMoe);
+        check(nemotron_refusal.find("nemotron_h_moe") != std::string::npos &&
+                  nemotron_refusal.find("cascade3") != std::string::npos,
+              "its refusal names the architecture and the engine tree");
     }
     {
         // the guards
