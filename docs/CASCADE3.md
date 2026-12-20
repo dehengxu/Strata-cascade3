@@ -1,0 +1,157 @@
+# Nemotron-Labs-Cascade-3 on the Wolf train
+
+Work in progress on the branch `wolf/cascade-3`. Nothing here ships yet.
+
+**The goal.** Serve `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` from a Wolf install on the `rtx` box (RTX 5060 Ti
+16 GB, Intel i5-10400, 76 GB RAM), fast enough to be the everyday model for Hermes. Then add it to the Wolf
+train's catalog ([WOLF.md](WOLF.md)).
+
+The brief this follows was written on 2026-12-20 for ticket T-0056 in the owner's chudmax ticket repo
+(`plans/prompt-strata-fork-nemotron-cascade-3.md` there). This page is the fork's working copy of it, with what a
+reading of the source here added.
+
+## Why this model
+
+The two Wolf families both disappoint on that card (T-0056 has the numbers, measured on the `rtx` box,
+2026-12-19/20):
+
+- Inkling-2-Mini GSQ-RCO-IQ3_S decodes at 64-69 tok/s at small context. With 8 slots only 18,944 tokens of KV fit
+  on the card, and a 107K-token conversation then decoded at 3.1 tok/s from host RAM.
+- NemoChonk Ultra decodes at about 22 tok/s, Compact at 26-32 tok/s. Both wait on expert copies over the PCIe
+  link, which this board runs at Gen3 x8 (6.5-7 GB/s under load).
+
+Why Cascade 3 should do better here. This is arithmetic from its `config.json`, not a measurement:
+
+- **Small KV.** Only 6 of 52 layers are attention, each with 2 KV heads of 128. About 6 KiB per token in BF16,
+  about 0.75 GiB for 128K tokens.
+- **Experts that may nearly fit.** About 29 B parameters of experts, roughly 13-17 GB at 3.5-4.5 bits per weight.
+- **Fewer active parameters.** About 3 B per token, against NemoChonk's 7 B.
+- **Small, fixed recurrent state.** About 2 MiB per Mamba layer in FP32, about 46 MiB per sequence at any length.
+
+## Where the weights come from
+
+NVIDIA (United States) made it. Its card says it is post-trained from
+`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16`. The owner ruled it in on 2026-12-20, and ruled that the fork
+builds the pack itself from NVIDIA's BF16 safetensors, without waiting for upstream Strata, as the fork did before
+for Qwen3.6 ([WOLF.md](WOLF.md#weights-from-the-maker-only)).
+
+- The pack or GGUF is made by us from NVIDIA's files. No community quant, however convenient.
+- Never the abliterated or "Heretic" variants.
+- License: **OpenMDW-1.1** (`https://openmdw.ai/license/1-1/`), not Apache. The modeling code is Apache-2.0. The
+  owner reads the license before the model ships.
+
+## The architecture
+
+`nemotron_h`, `NemotronHForCausalLM`. Facts from `config.json`, `modeling_nemotron_h.py`, `chat_template.jinja`
+and the model card on Hugging Face, read 2026-12-20.
+
+- **Layout.** 52 blocks set by `hybrid_override_pattern`
+  `MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME`: 23 `M` (Mamba-2), 23 `E` (MoE), 6 `*` (attention).
+  Hidden size 2688, vocabulary 131072, untied `lm_head`, final norm `backbone.norm_f`.
+- **Every block** is pre-norm, `x + mixer(RMSNorm(x))`, eps 1e-5, with one mixer: Mamba, attention or MoE. One
+  residual stream.
+- **Mamba-2.**
+  - 64 heads of dim 64 (inner width 4096), `n_groups` 8, state size 128, causal conv width 4 with bias, SiLU.
+  - `in_proj` gives 10304 = 2x4096 + 2x8x128 + 64 channels: the gate `z`, `xBC` (conv width 6144) and `dt`.
+  - `A = -exp(A_log)` per head, `dt = softplus(dt + dt_bias)`, a `D` skip per head.
+  - Gated RMSNorm (`MambaRMSNormGated`), group size 512, gated by `z`, then `out_proj`.
+  - Reference prefill: `mamba_chunk_scan_combined`, chunk 128. Reference decode: `selective_state_update`.
+  - Per sequence: a conv state and an SSM state.
+  - Tensors: `mixer.{in_proj,out_proj,conv1d,A_log,D,dt_bias,norm}`.
+- **Attention.** 32 query heads, 2 KV heads (GQA), head dim 128, no biases, causal. **No positional encoding:**
+  the rotary hook is a `TODO` in the modeling code, although `rope_theta` is in the config. Tensors
+  `mixer.{q,k,v,o}_proj`.
+- **MoE.**
+  - 128 routed experts, 6 per token, plus one shared expert.
+  - Non-gated experts: `down(relu(up(x))^2)`. Routed 2688→1856→2688; shared 2688→3712→2688.
+  - Routing: `sigmoid(x @ gate.weight^T)` in FP32; top 6 by `scores + e_score_correction_bias`; weights are the
+    chosen **unbiased** scores, normalized to sum 1, times `routed_scaling_factor` 2.5. `n_group` = `topk_group`
+    = 1, so the group step does nothing.
+  - Output: routed sum plus `shared_experts(x)`.
+- **Tokens.** BOS 1, EOS `[2, 11]`, pad 0.
+- **Chat template.** Reasoning in `<think>…</think>`, `enable_thinking` on by default, `truncate_history_thinking`.
+  Tool calls `<tool_call>…</tool_call>` with `<function>` and `<parameter>` inside.
+- **Weights.** BF16 safetensors, 13 shards, 6,243 tensors, under `backbone.layers.N.mixer.*`.
+
+## What the fork has, from reading the source
+
+Read on this branch, 2026-12-20. This is static reading, not a build or a run.
+
+Confirmed:
+
+- The NemoChonk engine is in `engine/src/nemochonk/`, with its configuration in `nc_config.hpp`. It reads a hybrid
+  pattern string of `M`, `*`, `E` and `-`. It has NoPE attention, a squared-ReLU FFN, an MoE with one shared
+  expert, sigmoid-plus-bias routing (`router_bias_in_score_space`), and the 16 GB plan with a VRAM expert pool and
+  a pinned-RAM tier (`ncx/`).
+- The vendored gguf-py (`engine/third_party/strata-gguf-py/gguf/constants.py`) names `nemotron_h`,
+  `nemotron_h_moe` and `mamba2`, with tensor lists for each.
+- No Mamba-2 scan exists in `engine/src`. The GDP code does have a Mamba-2 style gated RMSNorm followed by the
+  output projection (`gdp_mamba2_gated_rmsnorm_wo` in `pack/nemochonk_gdp.cu`), which may be reusable.
+
+Not in the brief, and they matter for the design:
+
+- **NemoChonk has three residual streams** (hyper-connections: `num_residuals`, `wide_max_forget`,
+  `nemochonk.hyper_connection.count`), mixed in `nc_engine.cu`. Cascade has one ordinary residual.
+- **NemoChonk groups a mixer and the FFN after it into one block** (the pattern parser in `nc_config.hpp` turns
+  `ME` into one block). Cascade's pattern parses that way too, but each of its letters is a block of its own with
+  its own norm.
+- **The GGUF loader accepts only `general.architecture = nemochonk`** and reads `nemochonk.*` keys.
+- **The tokenizer is Mistral's Tekken** (`nc_tekken.hpp`). Cascade has its own tokenizer.
+- **NemoChonk carries MTP and a DSA indexer**, which Cascade has none of.
+
+So the plan leans toward **a sibling engine that borrows NemoChonk's pieces** (the expert pool and its plan, the
+squared-ReLU and routing kernels, the server glue) rather than a Cascade mode inside NemoChonk. That decision is
+step 3, after the reference exists.
+
+## The plan, in order
+
+1. **A reference first.** Run the model once with `transformers` and the model's own modeling code on a short
+   prompt. Save the token ids, the logits for the first positions and the hidden states of every layer. Every later
+   step is checked against these. Keep the files out of the release and out of git.
+2. **The input format.**
+   - A: a `nemotron_h_moe` GGUF made by our own converter. Names and metadata are defined; likely the shortest path.
+   - B: a `.strata` pack like NemoChonk's, which the expert pool may need for its exact-size slots.
+   - Either way, made by us from NVIDIA's BF16 safetensors.
+3. **The engine.** A sibling of NemoChonk, or a Nemotron-H mode in it if that does not bend it out of shape. It
+   needs: a Mamba-2 block beside GDP; GQA with 2 KV heads and no indexer; plain up/down experts; unclamped squared
+   ReLU; the routing above; one residual stream. Read the layout from the pattern string.
+4. **The Mamba-2 layer.** Decode first (the one-token state update and the conv state shift). Then prefill: a
+   chunked scan with chunk 128; a plain sequential scan is fine as a first version if it is correct. Each step
+   matches the reference hidden states to BF16 tolerance before the next.
+5. **Memory plan for 16 GB.** Trunk, the KV of the 6 attention layers, the Mamba states and as many experts as fit
+   on the card; the rest in pinned RAM. Log the plan as `[ncx] PLAN` does, with the number of resident experts.
+   Plan KV for the full 131072 tokens up front.
+6. **Serving.** The chat template as shipped. `<think>` into the reasoning stream, as for NemoChonk
+   (`serve/nemochonk_dialect.py` is the model to follow). Tool calls in the template's format. Stop on 2 and 11.
+7. **Correctness gates before any release.** First-token logits match the reference. 64 greedy tokens on three
+   prompts match exactly, or the difference is explained. Serve-path tests like NemoChonk's
+   (`terminal/tests/terminal/test_nemochonk_*.py`) pass for the new family.
+8. **The Wolf catalog.** The family in `tools/fork/trains/wolf.policy.json` and its shape in `wolf.json`, with
+   download and memory sizes as the menu shows for the others. The owner's ruling is already in WOLF.md's table.
+
+Not in scope: a drafter, vision (Cascade 3 has none), multi-GPU, any change to the `mbp.rtx` train.
+
+## Where the work runs
+
+The reference run loads a 30 B model in BF16 (about 60 GB) and engine work needs CUDA. Both run on the `rtx` box,
+not the MacBook. Work on the Mac stays light: reading, writing, small CPU checks.
+
+## What to measure on the `rtx` box
+
+In the terms of T-0056's table:
+
+- prefill and decode tok/s at about 1K, 16K, 64K and 120K tokens of context;
+- the share of experts resident on the card;
+- PCIe traffic during decode (`nvidia-smi dmon -s ut`);
+- whether two Hermes sessions batch.
+
+Decode decides it. The bar is clearly better than NemoChonk Compact's 26-32 tok/s. Near Qwen4 Compact's 77-113
+tok/s on the same card, the Wolf train has an everyday model.
+
+## Status
+
+| Step | State |
+| --- | --- |
+| Branch, plan, owner's ruling recorded | done, 2026-12-20 |
+| 1. Reference outputs | not started |
+| 2-8 | not started |

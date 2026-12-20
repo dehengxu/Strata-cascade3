@@ -261,6 +261,11 @@ never "latest") and its own feed channel, so neither train's machines accept the
   adapter). A Western party's own work stays in even when that party also repackages a Chinese model. Ornith is out
   (derived from Qwen); Inkling's DFlash 2 drafter is in (Inco AI, a United States company, trained it for Inkling).
   The list is in [WOLF.md](WOLF.md).
+- 2026-12-20: Wolf takes weights only from the model's maker, or packs from upstream Strata's author. Packs the fork
+  makes itself from the maker's files are in. A LoRA, fine-tune or merge the fork did not make is out until its
+  provenance is shown, because weights can hide a behaviour that a trigger in the input wakes. The fork builds
+  Nemotron-Labs-Cascade-3 (NVIDIA) itself, without waiting for upstream, as it did for Qwen3.6
+  ([CASCADE3.md](CASCADE3.md)).
 - 2026-10-25: a small bugfix rides along with the story that touches it; there is no separate patch release per fix.
   Each concern still gets its own commit and a line in the pull request, and the review of a mixed pull request lands
   as a docs file in the same branch (see [PR24_REVIEW.md](PR24_REVIEW.md)).

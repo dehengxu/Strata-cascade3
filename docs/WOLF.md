@@ -23,11 +23,26 @@ The test is where the weights came from, not who repackaged them and not what a 
 - A model from a third country is not out by default. The owner decides.
 - A model whose origin nobody states stays out until the owner decides.
 
+### Weights from the maker only
+
+The owner's rule, 2026-12-20: **no strange candy from strange sources.** Where weights come from matters for more
+than their country. Weights can carry a hidden behaviour that wakes only when a certain trigger shows up in the
+input, and then does something harmful without saying so. This has been shown to work. A file passed along by a
+stranger is the easy way to plant one.
+
+- Wolf takes weights from the model's maker, and packs made by upstream Strata's author, who is a maker too.
+- Packs and conversions the fork makes itself from the maker's files are in.
+- A LoRA, fine-tune or merge the fork did not make itself is out until somebody can show where it came from and
+  that it carries no trigger behaviour. The owner decides.
+- The fork may build its own pack from the maker's files without waiting for upstream, as it did for Qwen3.6 on the
+  other train. Nemotron-Labs-Cascade-3 is the first Wolf model done this way ([CASCADE3.md](CASCADE3.md)).
+
 | Family | Maker | Wolf | Why |
 | --- | --- | --- | --- |
 | `inkling-2-mini` (every build: Strata's `.strata` packs, ISTA-DASLab's and Unsloth's GGUF) | Thinking Machines, United States | **in** | |
 | Inkling's DFlash 2 drafter | Inco AI, Inc., United States (its founders name UC San Diego and NVIDIA on the company's own page); trained for Inkling-2-Mini | **in** | Owner, 2026-12-19 |
 | `nemochonk` (Ultra, Compact, the picture reader, the DMTP5 drafter) | Mistral AI, France | **in** | Hugging Face only: the two ModelScope mirrors are dropped |
+| Nemotron-Labs-Cascade-3-30B-A3B (a pack the fork makes from NVIDIA's BF16 files) | NVIDIA, United States | **in**, not offered yet | Owner, 2026-12-20. Needs an engine first; work on branch `wolf/cascade-3` ([CASCADE3.md](CASCADE3.md)) |
 | `qwen`, `swift`, `coder`, `unsloth`, `gyro`, `nvfp4` | all built on Qwen3.8-Flash-Next (Qwen team, Alibaba Cloud) | out | Chinese base, whoever made the build |
 | `qwen36`, `qwen4-35b-a3b` | Qwen | out | |
 | `ornith` | Ornith AI | out | Derived from Qwen (owner, 2026-12-19) |
