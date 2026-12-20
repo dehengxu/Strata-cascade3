@@ -18,7 +18,11 @@
 //   A  hidden_XX = the residual stream after block XX, and the 53rd file hidden_52 = the
 //      post-norm_f hidden (what the lm_head reads);
 //   B  hidden_00 = the embedding output and hidden_XX = the residual stream after block
-//      XX-1 (torch's output_hidden_states layout, whose entry 0 is the embedding).
+//      XX-1 (torch's output_hidden_states layout, whose entry 0 is the embedding); the
+//      53rd file hidden_52 is the post-norm_f hidden under this convention too, not block
+//      51's output - the real-weights run measured cos 0.6793 for the pre-norm comparison
+//      against a file whose logits still matched at cos 0.999561.  Under either mapping
+//      hidden_52 is compared against the post-norm_f vector.
 // The decision prints both candidates' max_abs, so a wrong save shows itself immediately.
 // A hidden file with T rows is compared token by token; a single-row file is compared at
 // the last token only.  The reference values are BF16-rounded, so a perfect match still
@@ -886,7 +890,7 @@ struct Parity {
     // comparison state
     std::vector<LayerStats> agg;       // one per block, indexed by block_idx
     std::vector<LayerStats> agg_last;  // the same, last token only
-    LayerStats anchor_final;           // mapping A: hidden_52 vs the post-norm_f hidden
+    LayerStats anchor_final;           // hidden_52 vs the post-norm_f hidden (both mappings)
     LayerStats anchor_final_last;
     LayerStats anchor_embed;           // mapping B: hidden_00 vs the embedding output
     LayerStats anchor_embed_last;
@@ -1185,7 +1189,7 @@ struct Parity {
             c3_forward_step(real_tail ? plan : plan_stub, real_tail ? w_real : w_stub, mixers,
                             x.data(), logits.data(), capture);
             if (map == Map::B) compare_embed_anchor(t);  // once per token, not per block
-            if (map == Map::A && full_trunk()) compare_final_norm(t);
+            if (full_trunk()) compare_final_norm(t);
             attn_mixer.pos = t + 1;
             if (T <= 8 || t % 16 == 0 || t == T - 1) {
                 const double secs = std::chrono::duration_cast<std::chrono::duration<double>>(
@@ -1262,7 +1266,7 @@ struct Parity {
             map == Map::A ? "the residual stream after block 0 (hidden_XX = post-block-XX, "
                           "hidden_52 = post-norm_f)"
                           : "the token's embedding output (torch output_hidden_states; "
-                            "hidden_XX = post-block-(XX-1))",
+                            "hidden_XX = post-block-(XX-1), hidden_52 = post-norm_f)",
             a_max, a_sum / static_cast<double>(d()), b_max, b_sum / static_cast<double>(d()));
         std::fflush(stdout);
         require_ref_files();
@@ -1273,6 +1277,9 @@ struct Parity {
     // right after the detection, so a half-saved reference dir fails before the long blocks.
     void require_ref_files() {
         for (int b = 0; b < K; ++b) {
+            // Under mapping B a full trunk's last block has no body file of its own:
+            // hidden_52 is the post-norm_f anchor, and the gate below checks it.
+            if (map == Map::B && full_trunk() && b == K - 1) continue;
             const int idx = map == Map::B ? b + 1 : b;
             std::string err;
             HiddenRef* h = refs.open(idx, err);
@@ -1286,13 +1293,13 @@ struct Parity {
             }
             require_dtype_cols(*h, "hidden_" + std::to_string(idx));
         }
-        if (map == Map::A && full_trunk()) {
+        if (full_trunk()) {
             std::string err;
             HiddenRef* h = refs.open(52, err);
             if (!h) {
                 if (!err.empty()) die(err);
-                die("hidden_52.npy (the post-norm_f anchor of mapping A) is missing in '" +
-                    args.ref_dir + "'");
+                die("hidden_52.npy (the post-norm_f anchor) is missing in '" + args.ref_dir +
+                    "'");
             }
             require_dtype_cols(*h, "hidden_52");
         }
@@ -1304,6 +1311,13 @@ struct Parity {
             // for any block until it lands, at the latest at the last token.
             if (b != 0) return;
             if (!detect(hid)) return;
+        }
+        // Under mapping B a full trunk's last block has no body file: hidden_52 is the
+        // post-norm_f anchor (see the header), not block 51's output, so block 51 is not
+        // compared here.  A truncated trunk keeps the plain b + 1 comparison.
+        if (map == Map::B && full_trunk() && b == K - 1) {
+            last_res.assign(hid, hid + static_cast<std::ptrdiff_t>(d()));
+            return;
         }
         const int idx = map == Map::B ? b + 1 : b;
         compare_hidden(b, idx, hid, cur_token);
@@ -1338,8 +1352,9 @@ struct Parity {
         if (last) anchor_embed_last.add(x.data(), ref_row.data(), cfg.hidden_size, t);
     }
 
-    // Mapping A's anchor: hidden_52 is the post-norm_f hidden, recomputed from the last
-    // block's residual with the trunk's own rmsnorm (the same function, the same inputs).
+    // The hidden_52 anchor (both mappings): the post-norm_f hidden, recomputed from the
+    // last block's residual with the trunk's own rmsnorm (the same function, the same
+    // inputs).  Under mapping B block 51's own output has no body file (see on_block).
     void compare_final_norm(int t) {
         std::string err;
         HiddenRef* h = refs.open(52, err);
@@ -1400,13 +1415,15 @@ struct Parity {
         std::printf("\n== per-layer comparison (rows compared / tokens, then max_abs, mean_abs "
                     "and cosine over every compared element) ==\n");
         for (int b = 0; b < K; ++b) {
+            if (agg[static_cast<size_t>(b)].rows == 0)
+                continue;  // mapping B, full trunk: block 51 has no body file (see on_block)
             char name[32];
             const int idx = map == Map::B ? b + 1 : b;
             std::snprintf(name, sizeof name, "hidden_%02d.npy", idx);
             print_line(block_label(b), name, agg[static_cast<size_t>(b)],
                        agg_last[static_cast<size_t>(b)]);
         }
-        if (map == Map::A && full_trunk())
+        if (full_trunk())
             print_line("final norm_f", "hidden_52.npy", anchor_final, anchor_final_last);
         if (map == Map::B)
             print_line("embeddings", "hidden_00.npy", anchor_embed, anchor_embed_last);
@@ -1422,7 +1439,7 @@ struct Parity {
                           std::to_string(s.max_abs) + " > " + std::to_string(args.max_abs) + ")";
         };
         for (int b = 0; b < K; ++b) check(block_label(b), agg[static_cast<size_t>(b)]);
-        if (map == Map::A && full_trunk()) check("final norm_f", anchor_final);
+        if (full_trunk()) check("final norm_f", anchor_final);
         if (map == Map::B) check("embeddings", anchor_embed);
 
         double min_cos = std::numeric_limits<double>::infinity();
@@ -1440,7 +1457,7 @@ struct Parity {
             }
         };
         for (int b = 0; b < K; ++b) track(block_label(b), agg[static_cast<size_t>(b)]);
-        if (map == Map::A && full_trunk()) track("final norm_f", anchor_final);
+        if (full_trunk()) track("final norm_f", anchor_final);
         if (map == Map::B) track("embeddings", anchor_embed);
 
         std::printf("\n== logits (logits_last.npy) ==\n");

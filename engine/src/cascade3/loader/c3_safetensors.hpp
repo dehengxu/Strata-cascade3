@@ -406,7 +406,9 @@ struct JParser {
                     case 'r': out += '\r'; break;
                     case 't': out += '\t'; break;
                     case 'u': {
-                        uint32_t cp;
+                        // Written only when parse_hex4 succeeds; the init keeps g++ 13's
+                        // -Wmaybe-uninitialized (seen under CUDA 13.0) quiet.
+                        uint32_t cp = 0;
                         if (!parse_hex4(cp)) return false;
                         if (cp >= 0xD800u && cp <= 0xDBFFu) {
                             if (n - i < 2 || s[i] != '\\' || s[i + 1] != 'u')
