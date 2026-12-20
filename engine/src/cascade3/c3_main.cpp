@@ -1691,8 +1691,7 @@ public:
             }
             out.resize(static_cast<size_t>(numel));
             for (size_t i = 0; i < out.size(); ++i)
-                out[i] = c3_sf_le_bf16_to_f32(raw[i * 2] |
-                                              static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+                out[i] = c3_sf_le_bf16_to_f32(raw.data() + i * 2);
             return true;
         }
         // Q4G32, as bf16_bytes above: rows of row_bytes(cols) bytes, dequantized one row at

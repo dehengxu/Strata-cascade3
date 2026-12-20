@@ -723,10 +723,10 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
                     // and the FP32 vectors go straight in - no BF16 staging for the routed
                     // path.  The slot splits at the up matrix's bytes, the same up-then-down
                     // order the pinned store holds.
-                    C3_GPU_CUDA_CHECK(c3_q4g32_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                    C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
                                                          E::kMoeIntermediate, stream));
                     C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
-                    C3_GPU_CUDA_CHECK(c3_q4g32_cuda_gemv(
+                    C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
                         slot_base + expert_up_bytes_, d_moe_h_,
                         d_moe_obuf_ + (size_t)k * (size_t)d_model, E::kMoeIntermediate, d_model,
                         stream));
