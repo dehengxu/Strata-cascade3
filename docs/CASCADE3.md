@@ -208,7 +208,10 @@ tok/s on the same card, the Wolf train has an everyday model.
 | Branch, plan, owner's ruling recorded | done, 2026-12-20 |
 | Engine shape | decided: a sibling engine borrowing NemoChonk's pieces (2026-12-20, review) |
 | Who quantizes it | open, non-blocking: a vetted source, or the fork — only the 16 GB shipping pack waits on it |
-| 1. Reference outputs | not started |
+| CPU bring-up, `engine/src/cascade3/` | merged, all CPU-tested with no GPU and wired into one CMake tree with an end-to-end CPU test (`c3_e2e_test.cpp`): config (`c3_config.hpp`), Mamba-2 (`mamba2/`), attention (`attn/`), MoE (`moe/`), weight table (`weights/`), memory planner and the `[c3] PLAN` line (`plan/`), the 52-block forward driver (`runtime/`) |
+| CPU bring-up, around the engine | merged: the serve dialect (`terminal/serve/cascade3_dialect.py` with `cascade3_kind.py`) and the reference harness (`tools/fork/cascade3_reference.py`) |
+| Next gate | Step 1 on chudmax: the live GPU BF16 reference capture (token ids, per-layer hiddens, first logits). The engine steps after it are checked against these files |
+| 1. Reference outputs | not started — the next gate; runs on the chudmax node |
 | 2-8 | not started |
 
 ## For the agent who picks this up
