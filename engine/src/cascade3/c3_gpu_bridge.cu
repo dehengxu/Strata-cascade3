@@ -84,6 +84,18 @@ int c3_gpu_bridge_resident_experts(C3GpuBridge engine) {
     return engine == nullptr ? 0 : impl(engine).expert_cache().resident_count();
 }
 
+int c3_gpu_bridge_pool_slots(C3GpuBridge engine) {
+    return engine == nullptr ? 0 : impl(engine).pool_slots();
+}
+
+C3GpuPerfStats c3_gpu_bridge_perf_stats(C3GpuBridge engine) {
+    return engine == nullptr ? C3GpuPerfStats{} : impl(engine).perf_stats();
+}
+
+void c3_gpu_bridge_reset_perf_stats(C3GpuBridge engine) {
+    if (engine != nullptr) impl(engine).reset_perf_stats();
+}
+
 size_t c3_gpu_bridge_vram_bytes(C3GpuBridge engine) {
     return engine == nullptr ? 0 : impl(engine).vram_bytes_allocated();
 }

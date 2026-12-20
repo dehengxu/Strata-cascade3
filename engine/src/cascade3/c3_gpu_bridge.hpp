@@ -114,6 +114,17 @@ int c3_gpu_bridge_total_experts(C3GpuBridge engine);
 // How many experts are resident in the VRAM pool right now (the LRU's view).
 int c3_gpu_bridge_resident_experts(C3GpuBridge engine);
 
+// The VRAM pool's slot count (the LRU's capacity): what resident_experts can grow to as
+// requests warm the cache.  The startup log's "pool = N slots x one expert's bytes" is
+// this, never the (0 at start) resident count beside it.
+int c3_gpu_bridge_pool_slots(C3GpuBridge engine);
+
+// The step counters (C3GpuPerfStats: the routed-expert acquires' outcome and the bytes
+// the misses streamed host -> device) and their reset - the serving side's per-request
+// perf line reads one window, the request's prefill clears it.
+C3GpuPerfStats c3_gpu_bridge_perf_stats(C3GpuBridge engine);
+void c3_gpu_bridge_reset_perf_stats(C3GpuBridge engine);
+
 // What init allocated: the device side and the pinned side (the plan check's numbers).
 size_t c3_gpu_bridge_vram_bytes(C3GpuBridge engine);
 size_t c3_gpu_bridge_pinned_bytes(C3GpuBridge engine);

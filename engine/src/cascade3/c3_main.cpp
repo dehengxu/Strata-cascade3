@@ -1541,6 +1541,7 @@ public:
         if (generated.empty()) {
             cur_slot_ = requests_ % n_slots_;
             ++requests_;
+            reset_perf_stats();  // the request's DONE perf line reports this request alone
             if (!reset_slot_(cur_slot_, err)) return false;
             if (req.prompt.empty()) {  // the parser rejects an empty prompt; belt and braces
                 err = "empty_prompt";
@@ -1580,7 +1581,10 @@ public:
     size_t engine_vram_bytes() const { return gpu::bridge::c3_gpu_bridge_vram_bytes(eng_); }
     size_t engine_pinned_bytes() const { return gpu::bridge::c3_gpu_bridge_pinned_bytes(eng_); }
     int resident_experts() const { return gpu::bridge::c3_gpu_bridge_resident_experts(eng_); }
+    int pool_slots() const { return gpu::bridge::c3_gpu_bridge_pool_slots(eng_); }
     int total_experts() const { return gpu::bridge::c3_gpu_bridge_total_experts(eng_); }
+    gpu::C3GpuPerfStats perf() const { return gpu::bridge::c3_gpu_bridge_perf_stats(eng_); }
+    void reset_perf_stats() { gpu::bridge::c3_gpu_bridge_reset_perf_stats(eng_); }
     uint64_t pool_bytes() const { return pool_bytes_; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     uint64_t state_bytes() const { return state_bytes_; }
@@ -1871,7 +1875,7 @@ private:
         const int rc = gpu::bridge::c3_gpu_bridge_decode_step(eng_, slot, token, &out, stream_);
         if (rc != 0) {
             err = std::string("gpu decode_step: ") + cudaGetErrorString(static_cast<cudaError_t>(rc));
-            if (resident_experts() == 0)
+            if (pool_slots() == 0)
                 err += " (the VRAM expert pool is empty: --vram-experts-mb 0 leaves no slot for a "
                        "routed expert)";
             return false;
@@ -1974,7 +1978,7 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
                           "gpu: resident_experts=%d/%d (pool %s = %d slots x %s; the pinned host store "
                           "holds all %d, a miss streams one expert up on the serve stream)",
                           engine.resident_experts(), engine.total_experts(),
-                          mib(engine.pool_bytes()).c_str(), engine.resident_experts(),
+                          mib(engine.pool_bytes()).c_str(), engine.pool_slots(),
                           mib(gpu::c3_gpu_routed_expert_bytes(cfg.hidden_size, cfg.moe_intermediate))
                               .c_str(),
                           engine.total_experts());
@@ -2014,6 +2018,28 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
     opts.extra_info.push_back(std::string("weights=") + (engine.loaded() ? "loaded" : "unloaded"));
     opts.extra_info.push_back(std::string("gpu=") +
                               (engine.loaded() ? "cublas-bf16" : "none"));
+
+    // One [c3] perf line per completed GEN, on stderr (the protocol's stdout stays the session's): the DONE's
+    // decode rate beside the expert cache's window - the counters GpuEngine::step clears at the request's prefill.
+    // decode_tok_s is the decode phase's own rate (the DONE's decode_ms carried made - 1 steps; the first token
+    // came out of the prefill); the hit rate and the streamed bytes cover the whole request's steps.
+    opts.on_gen_done = [&engine](int made, size_t prompt_tokens, double decode_ms) {
+        const gpu::C3GpuPerfStats st = engine.perf();
+        const uint64_t acquires = st.expert_hits + st.expert_misses;
+        const double hit_rate =
+            acquires > 0 ? 100.0 * static_cast<double>(st.expert_hits) / static_cast<double>(acquires) : 0.0;
+        const double decode_toks = made > 1 ? static_cast<double>(made - 1) : 0.0;
+        const double tok_s = decode_ms > 0.0 ? decode_toks / (decode_ms / 1000.0) : 0.0;
+        const uint64_t steps =
+            static_cast<uint64_t>(prompt_tokens) + (made > 0 ? static_cast<uint64_t>(made) - 1u : 0u);
+        const double h2d_mib_per_tok =
+            steps > 0 ? static_cast<double>(st.h2d_bytes) / (1024.0 * 1024.0) / static_cast<double>(steps) : 0.0;
+        std::fprintf(stderr, "[c3] perf: decode_tok_s=%.2f hit_rate=%.1f%% hits=%llu misses=%llu "
+                             "h2d_mib_per_tok=%.2f\n",
+                     tok_s, hit_rate, (unsigned long long)st.expert_hits,
+                     (unsigned long long)st.expert_misses, h2d_mib_per_tok);
+        std::fflush(stderr);
+    };
 
     c3serve::C3ServeSession session(
         std::cin, std::cout, opts,

@@ -241,6 +241,16 @@ private:
     std::vector<uint8_t> pinned_;                     // one flag per slot
 };
 
+// The routed-expert cache's counters - the serving side's per-request perf line.  Every
+// acquire the engine makes (a decode step's top-k, an explicit preload) lands here: a hit
+// found the expert resident, a miss streamed its bytes host -> device.  Plain integers,
+// so the bridge hands the struct across the C++/CUDA boundary unchanged.
+struct C3GpuPerfStats {
+    uint64_t expert_hits = 0;    // acquires that found the expert resident (no copy)
+    uint64_t expert_misses = 0;  // acquires that had to stream the expert up
+    uint64_t h2d_bytes = 0;      // the bytes the misses streamed host -> device
+};
+
 #if defined(__CUDACC__)
 
 // Error check: an erroring cuda call returns its code from the enclosing function.
@@ -413,6 +423,17 @@ public:
         return slot >= 0 && slot < (int)kv_pos_.size() ? kv_pos_[(size_t)slot] : -1;
     }
 
+    // The expert pool's slot count (the LRU's capacity): what resident_count can grow to
+    // as requests warm the cache.  The startup log's "pool = N slots x one expert's
+    // bytes" is this, never the (0 at start) resident count beside it.
+    int pool_slots() const { return lru_.capacity(); }
+
+    // The step counters (C3GpuPerfStats) and their reset: a serving request clears them
+    // at its prefill and reads them at its DONE, so the perf line reports the one
+    // request's cache behavior, not the run's cumulative.
+    C3GpuPerfStats perf_stats() const { return perf_; }
+    void reset_perf_stats() { perf_ = C3GpuPerfStats{}; }
+
 private:
     static int kExpertsPerBlock() { return C3MoeDims::kNExperts; }
 
@@ -436,6 +457,7 @@ private:
     C3GpuTrunkDeviceWeights weights_;
     C3GpuBlas blas_;
     C3GpuExpertLru lru_;
+    C3GpuPerfStats perf_;
 
     int n_blocks_ = 0;
     int n_mamba_ = 0;
