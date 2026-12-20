@@ -31,11 +31,16 @@ Why Cascade 3 should do better here. This is arithmetic from its `config.json`, 
 ## Where the weights come from
 
 NVIDIA (United States) made it. Its card says it is post-trained from
-`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16`. The owner ruled it in on 2026-12-20, and ruled that the fork
-builds the pack itself from NVIDIA's BF16 safetensors, without waiting for upstream Strata, as the fork did before
-for Qwen3.6 ([WOLF.md](WOLF.md#weights-from-the-maker-only)).
+`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16`. The owner ruled it in on 2026-12-20. The fork brings it up
+without waiting for upstream Strata, as it did for Qwen3.6
+([WOLF.md](WOLF.md#weights-only-from-sources-the-owner-has-vetted)).
 
-- The pack or GGUF is made by us from NVIDIA's files. No community quant, however convenient.
+- **Who quantizes it is open.** The fork has never quantized or trained a model; it serves weights from third
+  parties. Either a quant from a source the owner has vetted, or the fork quantizes NVIDIA's BF16 files itself.
+  The owner has not signed up for the second. First find out whether the `rtx` box can do it and how long it
+  would take.
+- A quant from a publisher the owner has not vetted is out, however convenient. Several community GGUFs exist;
+  none is vetted today.
 - Never the abliterated or "Heretic" variants.
 - License: **OpenMDW-1.1** (`https://openmdw.ai/license/1-1/`), not Apache. The modeling code is Apache-2.0. The
   owner reads the license before the model ships.
@@ -109,9 +114,11 @@ step 3, after the reference exists.
    prompt. Save the token ids, the logits for the first positions and the hidden states of every layer. Every later
    step is checked against these. Keep the files out of the release and out of git.
 2. **The input format.**
-   - A: a `nemotron_h_moe` GGUF made by our own converter. Names and metadata are defined; likely the shortest path.
+   - A: a `nemotron_h_moe` GGUF. Names and metadata are defined; likely the shortest path.
    - B: a `.strata` pack like NemoChonk's, which the expert pool may need for its exact-size slots.
-   - Either way, made by us from NVIDIA's BF16 safetensors.
+   - Whose file it is follows the rule above: a vetted source, or our own quant if the owner chooses that. For
+     correctness work before then, the engine can load NVIDIA's BF16 files directly, or a plain conversion of them
+     with no quantization.
 3. **The engine.** A sibling of NemoChonk, or a Nemotron-H mode in it if that does not bend it out of shape. It
    needs: a Mamba-2 block beside GDP; GQA with 2 KV heads and no indexer; plain up/down experts; unclamped squared
    ReLU; the routing above; one residual stream. Read the layout from the pattern string.
@@ -153,5 +160,6 @@ tok/s on the same card, the Wolf train has an everyday model.
 | Step | State |
 | --- | --- |
 | Branch, plan, owner's ruling recorded | done, 2026-12-20 |
+| Who quantizes it | open: a vetted source, or the fork after a hardware and time estimate |
 | 1. Reference outputs | not started |
 | 2-8 | not started |
