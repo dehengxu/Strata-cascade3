@@ -122,7 +122,7 @@ HOOK_NEEDS = {
     "custom": ("find", "use_installed"),
     "setup": ("main", "say", "fail", "FAMILIES", "INKLING_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "model_alias", "sizes_of_family", "menu_families", "feed_models_setup",
               "setup_images", "inkling_fetch_dflash2", "inkling_family", "intel_control_setup", "prepare_pack_only", "mac_setup", "mac_control_setup", "sycl_setup",
-              "MODELS", "model_fit_label", "confirm_risk"),
+              "MODELS", "model_fit_label", "confirm_risk", "ok", "warn"),
     "server": ("main", "_main", "_autocorrect_shape_config"),
     "mcp": ("Strata", "Tools", "FALLBACK_FAMILIES", "ToolError", "INSTRUCTIONS", "tool_defs", "config_tag", "Strata.setup_module", "Strata.tables", "Strata.own_families",
             "Strata.recommend", "Strata._mac_recommend", "Strata.model_table", "Strata.engine_gpus", "Strata.sizes_of", "Strata.installed", "Strata.configs", "Strata.find_config",
@@ -511,8 +511,8 @@ def _loopback(host: str) -> bool:
 
 
 def _hub_repository(segments: list) -> str | None:
-    """"org/repo" (lower case) when the path is a model hub's file or listing address, on any host (an HF_ENDPOINT mirror has the same paths):
-    /<org>/<repo>/resolve|raw|blob/..., the same under /models/ or /datasets/ (ModelScope's form), /api/models/<org>/<repo>... and
+    """"org/repo" (lower case) when the path is a model hub's file or listing address, on any host (a mirror of the hub has the same paths):
+    /<org>/<repo>/resolve|raw|blob/..., the same under /models/ or /datasets/ (the form of another hub), /api/models/<org>/<repo>... and
     /api/v1/models/<org>/<repo>...  None for any other path."""
     if len(segments) >= 4 and segments[0] == "api" and segments[1] == "models":
         return f"{segments[2]}/{segments[3]}".lower()
@@ -1087,7 +1087,7 @@ def _code_names(fn: Any) -> set:
 #: where setup.py's main() has to go through for this hook's guards to hold: the place it chooses a family by itself on a PC (menu_families), the
 #: Mac's setups, the two setups for an Intel card, the pack-only path, the place it judges a size of its main engine's models for this PC
 #: (model_fit_label: the list `--check` prints, and the size menu) and the question it asks before a setup it expects to go badly
-#: (confirm_risk: the RAM line).  All are wrapped below.
+#: (confirm_risk: the RAM warning and the stop).  All are wrapped below.
 _SETUP_PLACES = ("menu_families", "mac_setup", "mac_control_setup", "sycl_setup", "intel_control_setup", "prepare_pack_only", "model_fit_label", "confirm_risk")
 #: the setup and install functions main() calls that were read for this hook, on upstream v0.2.35.  Each is wrapped here or ends in a wrapped
 #: install_<family>(a, family, ...).  A name main() calls that is not in this list stops the hook: a new path has to be read first.
@@ -1096,9 +1096,23 @@ _SETUP_REVIEWED = ("feed_models_setup", "intel_control_setup", "ling32_intel_set
                    "install_ling32_air", "install_nemochonk", "install_qwen4")
 #: the title main() prints on a PC when no family is named: "Strata - " + this + " on a normal PC ..." (the hook puts the train's name there)
 _PC_TITLE = ("Qwen3.8-Flash-Next", " on a normal PC")
-#: the words in main()'s RAM line on a PC that name a model: "RAM: 8 GB - the smallest model (the Coder) needs about 32 GB".  main() says the line
-#: before it looks at the family, so a setup of the train's own models gets it too (the hook takes these words out)
-_PC_RAM = " (the Coder)"
+#: main()'s RAM lines on a PC, in the pieces main() holds.  main() judges every PC by the smallest size of its main engine's models (MODELS), before
+#: it looks at the family, so a setup of the train's own models gets these lines too.  Where the train offers none of those sizes the hook says
+#: whose figure it is (_hook_setup: ram_words).  With 8 GB of RAM and a figure of 32 GB the lines are:
+#:   the warning, confirm_risk's msg:   "RAM: 8" + _PC_RAM_NEEDS + "32" + _PC_RAM_WHY
+#:   the stop, confirm_risk's stop:     "RAM: 8" + _PC_RAM_NEEDS + "32 GB", and under it the hint _PC_RAM_HINT
+#:   the line of ok() or warn():        "RAM: 8" + _PC_RAM_LESS[0] + "32" + _PC_RAM_LESS[1], and after it what main() adds for its low-RAM mode
+#: (`--check` says only the last one; a setup that goes on says the warning and then the last one.)
+_PC_RAM_NAME = " (the Coder)"                             # the model these words name
+_PC_RAM_NEEDS = " GB - the smallest model" + _PC_RAM_NAME + " needs about "
+_PC_RAM_WHY = (" GB: Strata keeps all of the model's experts in RAM (23-50 GB, whatever the GPU), so the OS will page them from disk. "
+               "Expect it to be very slow, and it may not start at all.")
+_PC_RAM_HINT = ("Strata keeps all of the model's experts in RAM (23-50 GB, whatever the GPU) and the GPU holds a copy of the most-used ones: it needs 32 GB of RAM "
+                "or more (48 GB for the full model); --model NAME --yes installs one anyway")
+_PC_RAM_LESS = (" GB (less than the ", " GB the smallest model needs)")
+#: all of them: main() has to hold each one exactly as it is here, or the hook stops (the hook puts other words in their place, so a sentence that
+#: upstream changed would be lost without a word)
+_PC_RAM = (_PC_RAM_NEEDS, _PC_RAM_WHY, _PC_RAM_HINT, *_PC_RAM_LESS)
 #: setup.py's switches for an installed model of one family (Qwen4-35B-A3B: the v3 update, the draft layer made again, the move to the main engine)
 _QWEN4_SWITCHES = ("--update-tier", "--refresh-draft-layer", "--move-to-main")
 
@@ -1118,8 +1132,9 @@ def setup_main_problem(ns: Mapping) -> str | None:
         return f"setup.py's main() calls {', '.join(new)}, which nobody has read for this train (_SETUP_REVIEWED)"
     if _PC_TITLE[0] not in names or not any(n.startswith(_PC_TITLE[1]) for n in names):
         return "setup.py's main() no longer prints the title this hook rewords (_PC_TITLE)"
-    if not any(_PC_RAM in n for n in names):
-        return "setup.py's main() no longer says the RAM line this hook rewords (_PC_RAM)"
+    changed = [w for w in _PC_RAM if w not in names]
+    if changed:
+        return f"setup.py's main() no longer says the RAM lines this hook rewords (_PC_RAM): it does not hold {changed[0]!r}"
     return None
 
 
@@ -1129,7 +1144,7 @@ def standin_main(ns: dict, reached: list) -> None:
     hook's look at main() gives the same answer for it.  Call it BEFORE the hook wraps main."""
     real = _code_names(ns["main"])
     names = sorted(n for n in real if n.isidentifier() and n in ns and (n in _SETUP_PLACES or n.endswith("_setup") or n.startswith("install_")))
-    words = sorted(n for n in real if n == _PC_TITLE[0] or n.startswith(_PC_TITLE[1]) or _PC_RAM in n or n.startswith("--"))       # (and the option names: the hook reads them from main())
+    words = sorted(n for n in real if n == _PC_TITLE[0] or n.startswith(_PC_TITLE[1]) or n in _PC_RAM or n.startswith("--"))       # (and the option names: the hook reads them from main())
     ns["_train_policy_reached"] = reached
     source = ("def main():\n    _train_policy_reached.append(list(sys.argv[1:]))\n    if _train_policy_reached is None:\n"
               "        return (" + "".join(n + ", " for n in names) + "".join(repr(w) + ", " for w in words) + ")\n    return 0\n")
@@ -1282,15 +1297,54 @@ def _hook_setup(ns: dict) -> None:
             return upstream(model, *args, **kwargs)
         return model_fit_label
 
-    def without_names(text: Any) -> Any:
-        return text.replace(_PC_RAM, "") if isinstance(text, str) else text
+    # main()'s RAM lines on a PC (_PC_RAM).  Their figure is the smallest size of the main engine's models, and they read as if it were the figure of the
+    # model that is set up.  A train that offers none of those sizes says whose figure it is and where the answer for its own models is.  Only words
+    # change: what main() does with the answer (it goes on, it asks, it stops with exit code 1) is upstream's.
+    main_sizes = ns["MODELS"].values() if isinstance(ns["MODELS"], Mapping) else ()
+    main_engine_offered = any(allowed_family(f) for d in main_sizes if isinstance(d, Mapping) for f in d.get("families", ("qwen", "swift")))
+    ram_figure = r"RAM: (\S+)" + re.escape(_PC_RAM_NEEDS) + r"(\S+)"
+    ram_warning, ram_stop = re.compile(ram_figure + re.escape(_PC_RAM_WHY)), re.compile(ram_figure + " GB")
+    ram_less = re.compile(r"RAM: (\S+)" + re.escape(_PC_RAM_LESS[0]) + r"(\S+)" + re.escape(_PC_RAM_LESS[1]) + "(.*)", re.S)
+
+    plan_judges = "`strata launch --plan` judges this computer for this release's models"
+
+    def not_ours(the: str) -> str:
+        return f"{the} {title()} release does not offer the main engine's sizes, so this figure is not about its models: {plan_judges} and changes nothing"
+
+    def ram_words(text: Any) -> Any:
+        """One of main()'s RAM lines in the train's words; any other text as it is."""
+        if not isinstance(text, str) or main_engine_offered:
+            return text
+        if text == _PC_RAM_HINT:
+            return not_ours("the") + "; --model NAME --yes goes on with this setup anyway"
+        found = ram_warning.fullmatch(text)
+        if found:
+            return f"RAM: {found[1]} GB - the smallest size of Strata's main engine needs about {found[2]} GB, and setup judges this PC by that figure. {not_ours('The')}."
+        found = ram_stop.fullmatch(text)
+        if found:
+            return f"RAM: {found[1]} GB - the smallest size of Strata's main engine needs about {found[2]} GB, and setup stops here by that figure"
+        found = ram_less.fullmatch(text)
+        if found:
+            return (f"RAM: {found[1]} GB (less than the {found[2]} GB the smallest size of Strata's main engine needs){found[3]}. The {title()} release does not "
+                    f"offer the main engine's sizes: {plan_judges}.")
+        return text
 
     def confirm_risk(upstream):
         def confirm_risk(msg, explicit, yes, stop, hint=None, *args, **kwargs):
-            # main()'s RAM line on a PC names a model the train leaves out (_PC_RAM).  The name is taken out here, where the words are handed on: they go to
-            # the screen and to the event stream (--output jsonl) from this one call
-            return upstream(without_names(msg), explicit, yes, without_names(stop), without_names(hint), *args, **kwargs)
+            # the RAM warning, and the stop with its hint: the words are changed here, where they are handed on, so the screen and the event stream
+            # (--output jsonl) get the same ones from this one call
+            msg, stop, hint = (ram_words(text) for text in (msg, stop, hint))
+            # whatever is left of upstream's words (a train that offers the main engine's sizes keeps them; so does a line upstream has worded another
+            # way since): the one model's name is taken out, so no model the train leaves out is named here
+            msg, stop, hint = (text.replace(_PC_RAM_NAME, "") if isinstance(text, str) else text for text in (msg, stop, hint))
+            return upstream(msg, explicit, yes, stop, hint, *args, **kwargs)
         return confirm_risk
+
+    def ram_line(upstream):
+        def said(msg, *args, **kwargs):
+            # ok() and warn(): the RAM line of `--check` and of a setup that goes on is said through one of them.  Every other line is upstream's
+            return upstream(ram_words(msg), *args, **kwargs)
+        return said
 
     def setup_images(upstream):
         def setup_images(a, gpu: dict, hip: bool, models_dir: Path):
@@ -1315,6 +1369,8 @@ def _hook_setup(ns: dict) -> None:
     _wrap(ns, "setup_images", setup_images)
     _wrap(ns, "model_fit_label", model_fit_label)
     _wrap(ns, "confirm_risk", confirm_risk)
+    _wrap(ns, "ok", ram_line)
+    _wrap(ns, "warn", ram_line)
     _wrap(ns, "inkling_fetch_dflash2", inkling_fetch_dflash2)
     _wrap(ns, "mac_setup", mac_setup)
     _wrap(ns, "mac_control_setup", mac_control_setup)
@@ -1896,6 +1952,17 @@ def _marked(owner: Any, *names: str) -> str | None:
     return ("not wrapped: " + ", ".join(missing)) if missing else None
 
 
+def _hub_address() -> str:
+    """The model hub's address as upstream's own code names it (strata_control/pictures.py, HF_DEFAULT).  This module names no model host itself:
+    upstream keeps those names out of the modules a running Terminal loads (terminal/tools/test_setup_model_pins.py), and the hosts this module
+    refuses come from the policy file.  The self-test builds its sample addresses from this one."""
+    from strata_control import pictures
+    hub = str(pictures.HF_DEFAULT).rstrip("/")
+    if not hub.startswith("https://") or hub.count("/") != 2:
+        raise ValueError(f"strata_control/pictures.py no longer names the model hub's address as https://host ({hub!r})")
+    return hub
+
+
 def _quietly(fn: Callable, *args, **kwargs) -> tuple:
     """(what fn returned, or ("exit", code) when it ended the program; everything it printed).  The self-test's own lines stay the only output."""
     import contextlib
@@ -2090,6 +2157,8 @@ def _selftest_checks(allow_log: bool) -> list:
     def _network():
         from strata_control import netpolicy, transfer
         import urllib.request
+        hub = _hub_address()
+        hub_in_capitals = "https://" + hub.split("://", 1)[-1].upper()
         problem = _marked(netpolicy, "build_opener")
         if problem:
             return problem
@@ -2102,23 +2171,23 @@ def _selftest_checks(allow_log: bool) -> list:
         release = (net["release_repositories"] or ("owner/repository",))[0]
         good = ["http://127.0.0.1:8080/v1/models", "http://localhost:8080/health", "http://[::1]:8080/health", "https://example.com/picture.png", "file:///tmp/x", "",
                 f"https://github.com/{release}", f"https://github.com/{release}/archive/refs/heads/main.zip",
-                *(f"https://huggingface.co/{repo}/resolve/main/file.bin" for repo in repos),
-                *(f"https://HuggingFace.co/{repo.upper()}/resolve/main/file.bin" for repo in repos[:1]),           # (letter case does not count)
+                *(f"{hub}/{repo}/resolve/main/file.bin" for repo in repos),
+                *(f"{hub_in_capitals}/{repo.upper()}/resolve/main/file.bin" for repo in repos[:1]),           # (letter case does not count)
                 *(f"https://hub-mirror.example/api/models/{repo}/tree/main" for repo in repos[:1]),
                 *(f"https://hub-mirror.example/models/{repo}/resolve/master/file.bin" for repo in repos[:1])]
-        bad = [(f"https://huggingface.co/{another_repo}/resolve/main/model.gguf", "repo"),
-               (f"https://huggingface.co/{another_repo}/raw/main/config.json", "repo"), (f"https://huggingface.co/{another_repo}/blob/main/model.gguf", "repo"),
+        bad = [(f"{hub}/{another_repo}/resolve/main/model.gguf", "repo"),
+               (f"{hub}/{another_repo}/raw/main/config.json", "repo"), (f"{hub}/{another_repo}/blob/main/model.gguf", "repo"),
                (f"https://hub-mirror.example/api/models/{another_repo}/tree/main", "repo"), (f"https://hub-mirror.example/api/v1/models/{another_repo}/repo/files", "repo"),
                (f"https://hub-mirror.example/models/{another_repo}/resolve/master/file.bin", "repo"),
-               (f"https://huggingface.co/{another_repo.replace('/', '%2F')}/resolve/main/model.gguf", "repo"),          # %2F is a "/"
+               (f"{hub}/{another_repo.replace('/', '%2F')}/resolve/main/model.gguf", "repo"),          # %2F is a "/"
                (f"https://github.com/{release}/releases/download/v0/train-policy-selftest-weights.pack", "release"),
                (f"https://github.com/{release}/releases/latest/download/train-policy-selftest-weights.pack", "release"),
                *((f"https://evillocalhost/{another_repo}/resolve/main/x.bin", "repo"), (f"http://notlocalhost/{another_repo}/resolve/main/x", "repo")),      # not this computer
                # the repository decides, not its owner and not how its name begins
-               *((f"https://huggingface.co/{repo.split('/')[0]}/train-policy-selftest-another-model/resolve/main/model.gguf", "repo") for repo in repos if "/" in repo),
-               *((f"https://huggingface.co/{repo}-train-policy-selftest/resolve/main/model.gguf", "repo") for repo in repos),
-               *((f"https://huggingface.co/{repo}/resolve/main/../../../{another_repo}/resolve/main/x.bin", "address") for repo in repos[:1]),
-               *((f"https://huggingface.co/{repo}/resolve/main/%2e%2e/%2e%2e/x.bin", "address") for repo in repos[:1]),
+               *((f"{hub}/{repo.split('/')[0]}/train-policy-selftest-another-model/resolve/main/model.gguf", "repo") for repo in repos if "/" in repo),
+               *((f"{hub}/{repo}-train-policy-selftest/resolve/main/model.gguf", "repo") for repo in repos),
+               *((f"{hub}/{repo}/resolve/main/../../../{another_repo}/resolve/main/x.bin", "address") for repo in repos[:1]),
+               *((f"{hub}/{repo}/resolve/main/%2e%2e/%2e%2e/x.bin", "address") for repo in repos[:1]),
                *((f"https://{host}/models/any/model/resolve/master/file.bin", "host") for host in net["denied_hosts"]),
                *((f"https://cdn.{host}/file.bin", "host") for host in net["denied_hosts"][:1])]
         if net["release_repositories"] and net["release_assets"]:
@@ -2351,6 +2420,7 @@ def _selftest_checks(allow_log: bool) -> list:
     def _direct_tools():
         import types
         import urllib.request
+        hub = _hub_address()
         scope, inspect_tool = load_tool("quantscope"), load_tool("strata_inspect")
         problem = _marked(vars(scope), "http", "resolve", "main") or _marked(vars(inspect_tool), "main")
         if problem:
@@ -2372,8 +2442,8 @@ def _selftest_checks(allow_log: bool) -> list:
         real = scope.urllib
         scope.urllib = types.SimpleNamespace(request=types.SimpleNamespace(urlopen=opens, Request=urllib.request.Request))
         try:
-            for call, arg in ((scope.http, f"https://huggingface.co/{another_repo}/resolve/main/model.gguf"), (scope.resolve, f"hf:{another_repo}"),
-                              (scope.resolve, f"https://huggingface.co/{another_repo}/resolve/main/model.gguf"),
+            for call, arg in ((scope.http, f"{hub}/{another_repo}/resolve/main/model.gguf"), (scope.resolve, f"hf:{another_repo}"),
+                              (scope.resolve, f"{hub}/{another_repo}/resolve/main/model.gguf"),
                               *((scope.resolve, f"https://{host}/models/any/model/resolve/master/x.gguf") for host in policy["network"]["denied_hosts"][:1])):
                 try:
                     _quietly(call, arg)
@@ -2400,7 +2470,7 @@ def _selftest_checks(allow_log: bool) -> list:
         return (_marked(mod.Strata.__dict__, "setup_module", "tables", "own_families", "recommend", "_mac_recommend", "installed") or _marked(mod.Tools.__dict__, "install_plan", "strata_start")
                 or _marked(vars(mod), "tool_defs")
                 or _marked(vars(setup), "main", "say", "menu_families", "feed_models_setup", "setup_images", "inkling_fetch_dflash2", "mac_setup", "mac_control_setup", "sycl_setup",
-                           "intel_control_setup", "prepare_pack_only", "model_fit_label", "confirm_risk"))
+                           "intel_control_setup", "prepare_pack_only", "model_fit_label", "confirm_risk", "ok", "warn"))
 
     @check("the catalog offers exactly the train's families and their sizes")
     def _families():
@@ -2505,7 +2575,7 @@ def _selftest_checks(allow_log: bool) -> list:
         return None
 
     @check("setup.py as a program: another family, a setup that names no model and the switches of other families stop before upstream's main(); "
-           "`--check` lists no size of another model, and the RAM line names none")
+           "`--check` lists no size of another model, and the RAM lines say whose figure they give")
     def _setup_program():
         site = next(s for s in HOOK_SITES if s["hook"] == "setup")
         path, line = site_path(site, root), hook_line("setup")
@@ -2531,10 +2601,10 @@ def _selftest_checks(allow_log: bool) -> list:
                 moved = types.FunctionType(code.replace(co_names=tuple("train_selftest_moved" if n == place else n for n in code.co_names)), ns)       # (read, never run)
                 if place not in str(setup_main_problem({**ns, "main": moved})):
                     return f"a main() that no longer goes through {place} would not be noticed"
-            ram_words = sorted(n for n in _code_names(ns["main"]) if _PC_RAM in n)          # upstream's own words of the RAM line, as main() holds them
-            reworded = types.FunctionType(code.replace(co_consts=tuple(c.replace(_PC_RAM, "") if isinstance(c, str) else c for c in code.co_consts)), ns)
-            if "_PC_RAM" not in str(setup_main_problem({**ns, "main": reworded})):
-                return "a RAM line that upstream words another way would not be noticed"
+            for words in _PC_RAM:                         # upstream's own words of the RAM lines, as main() holds them: each one with a word more
+                said_anew = types.FunctionType(code.replace(co_consts=tuple(c + " now" if isinstance(c, str) and c == words else c for c in code.co_consts)), ns)
+                if "_PC_RAM" not in str(setup_main_problem({**ns, "main": said_anew})):
+                    return f"a RAM line that upstream words another way would not be noticed ({words.strip()[:40]}...)"
             standin_main(ns, reached)                     # upstream's main() is never entered here: nothing is installed
             ns["feed_models_setup"] = lambda *a, **k: fed.append(1)
             hook("setup", ns)
@@ -2595,10 +2665,28 @@ def _selftest_checks(allow_log: bool) -> list:
                     got, said = _quietly(ns["model_fit_label"], size, 64.0, {"index": 0, "name": "train-selftest", "vram_gb": 24.0})
                     if got != ("exit", 2) or title() not in said or "strata launch --plan" not in said or names_left_out(said):
                         return f"`setup.py {' '.join(argv)}` would still say whether the size {size} of another model fits this PC: {got}"
-            # the RAM line of a PC, with upstream's own words: said on the screen without the name of a model the train leaves out
-            got, said = _quietly(ns["confirm_risk"], "RAM: 8" + ram_words[0] + "32 GB", False, True, "RAM: 8" + ram_words[-1] + "32 GB", "more RAM fixes it")
-            if got != ("exit", 1) or said.count("RAM: 8 ") != 2 or names_left_out(said):
+            # the RAM lines of a PC, with upstream's own words (_PC_RAM).  Upstream's stop is kept and no model the train leaves out is named.  Where the
+            # train offers none of the main engine's sizes, each line says whose figure it gives and where the answer for the train's models is
+            figure, less = "RAM: 8" + _PC_RAM_NEEDS + "32", "RAM: 8" + _PC_RAM_LESS[0] + "32" + _PC_RAM_LESS[1]
+            got, said = _quietly(ns["confirm_risk"], figure + _PC_RAM_WHY, False, True, figure + " GB", _PC_RAM_HINT)
+            if got != ("exit", 1) or said.count("RAM: 8 GB") != 2 or names_left_out(said):
                 return f"the RAM line of a PC setup names {(names_left_out(said) or ['nothing, and is not said twice as upstream says it'])[0]}"
+            lines = [said, _quietly(ns["warn"], less)[1], _quietly(ns["ok"], less + "; train-selftest")[1]]
+            if any("RAM: 8 GB" not in text or names_left_out(text) for text in lines) or "; train-selftest" not in lines[2]:
+                return "the RAM line that `setup.py --check` says on a PC is not said, or names a model the train leaves out"
+            if len(sizes) == len(ns["MODELS"]):
+                upstreams = [w.strip() for w in (_PC_RAM_NEEDS, _PC_RAM_WHY, _PC_RAM_HINT, _PC_RAM_LESS[1])]
+                shown = [l for l in said.splitlines() if l.startswith("  ") and l.strip()] + lines[1:]        # the warning, the stop, its hint; then the two lines
+                if (len(shown) != 5 or any("main engine" not in l or any(w in l for w in upstreams) for l in shown)
+                        or any("strata launch --plan" not in l for l in (shown[0], *shown[2:]))):
+                    return "a RAM line of a PC setup still reads as if its figure were the figure of this release's models"
+            # a RAM line that upstream words another way is not reworded, and still it names no model the train leaves out
+            said_anew = "Memory: 8" + _PC_RAM_NEEDS + "32"
+            got, said = _quietly(ns["confirm_risk"], said_anew + _PC_RAM_WHY, False, True, said_anew + " GB", _PC_RAM_HINT)
+            if got != ("exit", 1) or said.count("Memory: 8 GB") != 2 or _PC_RAM_NAME.strip() in said or names_left_out(said):
+                return "a RAM line of a PC setup that upstream words another way would name a model the train leaves out"
+            if _quietly(ns["warn"], "train-selftest")[1].strip() != "[!]  train-selftest" or _quietly(ns["ok"], "train-selftest")[1].strip() != "[ok] train-selftest":
+                return "a line of setup that is not the RAM line is no longer said as upstream says it"
         finally:
             sys.argv = kept
         return None

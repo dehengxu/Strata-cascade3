@@ -20,7 +20,8 @@ tree still holds nothing of it: `--train NAME` on the commands above writes it i
 it, and without `--train` every command does exactly what it did before. The Wolf train is the first one
 (.github/workflows/fork-wolf-release.yml runs these commands on a tag v<upstream version>-wolf.<N>):
 
-  bake TREE --train NAME      The train's release address (a rolling release at a fixed tag, never releases/latest), the
+  bake TREE --train NAME      The train's release address (a rolling release at a fixed tag, never releases/latest) and
+                              that release's page where a Terminal names the releases page, the
                               train's public key beside upstream's (not the mbp.rtx key), the train's feed channel in
                               place of "stable", the policy file, the policy's one-line hooks, and the train's package
                               data (files left out, download sources switched off, texts that name a left-out model
@@ -76,6 +77,10 @@ CHANNEL_SITES = (
     ("terminal/strata_control/feed_models.py", 'channel="stable"', 1),
     ("terminal/strata_control/drafting_fetch.py", 'channel="stable"', 2),
 )
+#: where a Terminal names the releases page it sends a person to for another package (strata_control/engine_component.py wrong_make_notice,
+#: strata_control/updater.py make_guard): (file, the name the address is given to). A train writes the page of its rolling release there:
+#: the repository's whole list of releases shows the other train's installers first. The mbp.rtx bake leaves it.
+RELEASES_PAGE_SITE = ("terminal/strata_control/engine_component.py", "RELEASES_URL")
 #: the same thing said in any other baked file would be a place the table above does not know
 _CHANNEL_ELSEWHERE = re.compile(rb"""channel\W{1,12}(?:str\W{1,6})?["']stable["']""")
 #: the two functions of strata_control/feed.py that read a signed feed. They check the channel only when the caller names one, so a reader that
@@ -390,6 +395,18 @@ def _own_policy_module():
     return train_policy
 
 
+def rolling_page(train: dict) -> str:
+    """The page of a train's rolling release: where a person finds the train's own files, and no other train's."""
+    return f"https://github.com/{train['release']['repository']}/releases/tag/{train['release']['rolling_tag']}"
+
+
+def _releases_page_texts(train: dict) -> tuple[str, str]:
+    """The line of RELEASES_PAGE_SITE's file that names the releases page: (as the owner/repository rewrite leaves it, as a Terminal of the
+    train has it). The bake writes the second in place of the first, and the audit looks for the second in every archive."""
+    name = RELEASES_PAGE_SITE[1]
+    return f'{name} = "https://github.com/{train["release"]["repository"]}/releases"', f'{name} = "{rolling_page(train)}"'
+
+
 def _addressed(raw: bytes, train: dict) -> bytes:
     """`raw` with a train's owner/repository and release address in place of upstream's: the first rewrite of every baked file."""
     repository = train["release"]["repository"]
@@ -455,7 +472,7 @@ def _channel_free_reads(rel: str, data: bytes, tree: ast.Module | None = None) -
         return []                                         # the file names neither the feed module nor one of its two readers
     try:
         tree = tree if tree is not None else _parsed(rel, data)
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, ValueError, RecursionError) as exc:
         raise SystemExit(f"{rel} cannot be read as Python ({type(exc).__name__}), so its feed readers cannot be checked; nothing was written") from None
     modules, bare = {"feedmod", "feed"}, set()            # the names the feed module goes by here, and its readers imported by name
     calls: list[tuple[str, ast.Call]] = []
@@ -501,15 +518,16 @@ def _family_commands(text: str, policy: dict) -> list[str]:
     return found
 
 
-def _compiles(rel: str, data: bytes) -> ast.Module:
-    """Stop unless this Python file, with its hook line in, compiles; the file parsed, for the checks that follow."""
+def _compiles(rel: str, data: bytes, what: str = "with the train's hook line in it") -> ast.Module:
+    """Stop unless this Python file compiles as the bake is about to write it (`what` says after which change); the file parsed, for the
+    checks that follow."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")                   # upstream's own SyntaxWarnings are not this step's news
         try:
             tree = ast.parse(data, rel)
             compile(tree, rel, "exec", dont_inherit=True)
         except (SyntaxError, ValueError) as exc:
-            raise SystemExit(f"{rel} is not valid Python with the train's hook line in it (line {getattr(exc, 'lineno', None)}: {getattr(exc, 'msg', exc)}); "
+            raise SystemExit(f"{rel} is not valid Python {what} (line {getattr(exc, 'lineno', None)}: {getattr(exc, 'msg', exc)}); "
                              "nothing was written") from None
     return tree
 
@@ -567,6 +585,19 @@ def _bake_train(tree: Path, train: dict, pub: Path | None) -> list[str]:
     for rel in targets:
         if stale.search(work.read(rel)):
             raise SystemExit(f"{rel} still names a releases/latest address after the bake: upstream wrote it in a new way; update tools/fork/fork_release.py")
+    # ... and the releases page a Terminal sends a person to: the rolling release's own page. The repository's whole list of releases is the
+    # other train's too, so no baked file may still name it.
+    page_rel, (page_old, page_new) = RELEASES_PAGE_SITE[0], _releases_page_texts(train)
+    raw = work.read(page_rel)
+    if raw.count(page_old.encode()) != 1:
+        raise SystemExit(f"bake expected `{page_old}` once in {page_rel} and found it {raw.count(page_old.encode())} times: upstream changed where a Terminal "
+                         "names the releases page; read the file and update RELEASES_PAGE_SITE in tools/fork/fork_release.py")
+    work.write(page_rel, raw.replace(page_old.encode(), page_new.encode()))
+    whole_list = re.compile(rb"github\.com/" + re.escape(repository.encode()) + rb"/releases(?!/[\w-]|[\w-])")
+    for rel in targets:
+        if whole_list.search(work.read(rel)):
+            raise SystemExit(f"{rel} still names the repository's whole releases page after the bake (the {name} train's own is {rolling_page(train)}): "
+                             "upstream wrote it in a new place; read it and update tools/fork/fork_release.py")
 
     # 2. the keys a Terminal of the train trusts: upstream's (its engine packages carry its signature) and the train's. Not the mbp.rtx key.
     keys = json.loads(work.read(KEYS_FILE).decode("utf-8-sig"))
@@ -647,6 +678,8 @@ def _bake_train(tree: Path, train: dict, pub: Path | None) -> list[str]:
                 raise SystemExit(f"bake expected `{old}` once in {rel} and found it {raw.count(old.encode('utf-8'))} times: upstream changed the text; "
                                  "read the file and update the train's package.replace")
             raw = raw.replace(old.encode("utf-8"), new.encode("utf-8"))
+        if rel.endswith(".py"):
+            _compiles(rel, raw, "after the train's package.replace rows")   # a row that breaks a program's file stops here, with nothing written
         work.write(rel, raw)
     for rel in [r for r in targets if r.endswith(".md")] + [r for r in TRAIN_READ_DOCS if (tree / r).is_file()]:
         named = _family_commands(work.read(rel).decode("utf-8", errors="replace"), policy)
@@ -909,7 +942,7 @@ def _audit_archive(archive: Path, train: dict, key_id: str, policy_bytes: bytes,
     from strata_control import signing
     module = _own_policy_module()
     sites = [(_packed(str(site["file"])), site) for site in module.HOOK_SITES]
-    wanted = (KEYS_FILE, POLICY_FILE, POLICY_MODULE, "terminal/strata_cli/update_cmd.py", *(rel for rel, _, _ in CHANNEL_SITES))
+    wanted = (KEYS_FILE, POLICY_FILE, POLICY_MODULE, "terminal/strata_cli/update_cmd.py", RELEASES_PAGE_SITE[0], *(rel for rel, _, _ in CHANNEL_SITES))
     data_dir, name = _packed(DATA_DIR), archive.name
     try:
         inside, members = _archive_files(archive, tuple(dict.fromkeys([_packed(w) for w in wanted] + [rel for rel, _ in sites])), (data_dir, "docs"))
@@ -933,6 +966,8 @@ def _audit_archive(archive: Path, train: dict, key_id: str, policy_bytes: bytes,
         say(f"{name} carries a policy that is not this tree's {train['policy']}")
     if f'DEFAULT_FEED = "{train["rolling_url"]}/{FEED_NAME}"'.encode() not in (update_cmd or b""):
         say(f"{name} does not read its updates from {train['rolling_url']}")
+    if _releases_page_texts(train)[1].encode() not in (inside.get(_packed(RELEASES_PAGE_SITE[0])) or b""):
+        say(f"{name} does not send a person to {rolling_page(train)} for another package ({_packed(RELEASES_PAGE_SITE[0])})")
 
     # the channel, in every place the bake writes it
     for rel, text, count in CHANNEL_SITES:

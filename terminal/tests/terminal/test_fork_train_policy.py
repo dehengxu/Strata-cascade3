@@ -1783,15 +1783,21 @@ card = {"index": 0, "name": "NVIDIA 24 GB", "vram_gb": 24.0, "arch": "89", "driv
 for size in ("Q2_0", "IQ1_M", "UD-Q4_K_XL", "NVFP4", "no-such-size"):
     out["calls"]["size check " + size] = run(lambda: ns["model_fit_label"](size, 64.0, card), ["--check"])
 out["calls"]["size check, family named"] = run(lambda: ns["model_fit_label"]("Q2_0", 64.0, card), ["--check", "--family", "inkling-2-mini"])
-# the RAM line of a PC, in upstream's own words (the pieces main() holds), on the screen and in the event stream of --output jsonl
-out["ram_words"] = sorted(n for n in tp._code_names(upstream_main) if "(the Coder)" in n)
+# the RAM lines of a PC, in upstream's own words (sys.argv[4], written out in the test: not put together from the module's pieces), on the screen and
+# in the event stream of --output jsonl
+ram = json.loads(sys.argv[4])
+out["ram_in_main"] = [w for w in ram["pieces"] if w in tp._code_names(upstream_main)]
+out["ram_pieces"] = list(tp._PC_RAM)
 events = io.StringIO()
 ns["_JSONL"].append(events)
 try:
-    line = "RAM: 8" + out["ram_words"][0] + "32 GB"
-    out["calls"]["ram line"] = run(lambda: ns["confirm_risk"](line + ": Strata keeps all of the model's experts in RAM", False, True, line, "--model NAME --yes installs one anyway"))
-    out["calls"]["ram line, asked for"] = run(lambda: ns["confirm_risk"](line, True, True, line, "a hint"))
+    out["calls"]["ram line"] = run(lambda: ns["confirm_risk"](ram["warning"], False, True, ram["stop"], ram["hint"]))
+    out["calls"]["ram line, asked for"] = run(lambda: ns["confirm_risk"](ram["warning"], True, True, ram["stop"], ram["hint"]))
     out["calls"]["another risk"] = run(lambda: ns["confirm_risk"]("Q2_0 needs 38 GB", True, True, "stopped", question="  Go on?"))
+    out["calls"]["ram line of the check"] = run(lambda: ns["warn"](ram["less"]))
+    out["calls"]["ram line of the check, low-RAM mode"] = run(lambda: ns["ok"](ram["less"] + ram["low"]))
+    out["calls"]["another warning"] = run(lambda: ns["warn"]("less than 12 GB of VRAM: Strata will run, but most experts stay on the CPU and it will be slow"))
+    out["calls"]["another ok line"] = run(lambda: ns["ok"]("RAM: 64 GB"))
 finally:
     ns["_JSONL"].remove(events)
 out["ram_events"] = [json.loads(l) for l in events.getvalue().splitlines()]
@@ -1819,6 +1825,9 @@ out["main"] = {"upstream's own": tp.setup_main_problem({**plain, "main": upstrea
                "a new setup": variant(add=("glm_setup",), give=("glm_setup",)), "a new installer": variant(add=("install_glm5",), give=("install_glm5",)),
                "no title": variant(drop=(" on a normal PC*",)), "another title": variant(drop=("Qwen3.8-Flash-Next",)),
                "no size check": variant(drop=("model_fit_label",)), "no risk question": variant(drop=("confirm_risk",)), "another RAM line": variant(drop=(" GB - the smallest model*",)),
+               "another reason in the RAM warning": variant(drop=(" GB: Strata keeps all of*",)), "another RAM hint": variant(drop=("Strata keeps all of the model's experts*",)),
+               "a RAM hint with a word more": variant(drop=("Strata keeps all of the model's experts*",), add=(ram["hint"] + " (or more)",)),
+               "another RAM line of the check": variant(drop=(" GB the smallest model needs)",)), "another start of that line": variant(drop=(" GB (less than the ",)),
                "no --inspect": variant(drop=("--inspect",)), "no --family": variant(drop=("--family",)), "no --update-tier": variant(drop=("--update-tier",)),
                "not a function": tp.setup_main_problem({**plain, "main": None})}
 changed = dict(plain)
@@ -1830,6 +1839,29 @@ except tp.HookError as exc:
     out["main"]["an installer with other parameters"] = str(exc)
 out["options"] = sorted(n for n in tp._code_names(upstream_main) if n.startswith("--"))
 result(out)
+'''
+
+#: setup.py's RAM lines of a PC under the policy file that is in the copy: upstream's words (argv[3]) through the hooked confirm_risk, warn and ok
+RAM_LINES = CHILD_HEAD + r'''
+from strata_control import train_policy as tp
+text = (root / "setup.py").read_text(encoding="utf-8")
+head, _tail = text.split(tp.hook_line("setup"), 1)
+ns = {"__name__": "__main__", "__file__": str(root / "setup.py")}
+with quietly():
+    exec(compile(head, str(root / "setup.py"), "exec"), ns)
+tp.standin_main(ns, [])
+exec(tp.hook_line("setup"), ns)
+def said(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            fn(*args)
+        except SystemExit as stop:
+            out.write(f"exit {stop.code}")
+    return out.getvalue()
+ram = json.loads(sys.argv[3])
+result({"offered": sorted(tp.families()), "stop": said(ns["confirm_risk"], ram["warning"], False, True, ram["stop"], ram["hint"]),
+        "less": said(ns["warn"], ram["less"]), "low": said(ns["ok"], ram["less"] + ram["low"])})
 '''
 
 #: Inkling-2-Mini's drafter in the baked copy: setup's own fetch with its downloader replaced by a note of the call, and what `strata drafting` asks for
@@ -1881,7 +1913,7 @@ class BakedCopy(unittest.TestCase):
         shutil.copyfile(WOLF_POLICY, cls.policy_file)
         cls.gate = cls.child("-m", "strata_control.train_policy", "--selftest", "--expect", "wolf")
         cls.baked = cls.result(BAKED, json.dumps(cls.addresses()))
-        cls.program = cls.result(PROGRAM, json.dumps(cls.COMMANDS))
+        cls.program = cls.result(PROGRAM, json.dumps(cls.COMMANDS), json.dumps(cls.UPSTREAMS_RAM))
 
     # ---- the children
     @classmethod
@@ -2177,7 +2209,11 @@ class BakedCopy(unittest.TestCase):
                             ("no pack-only path", "no longer goes through prepare_pack_only"), ("a new setup", "calls glm_setup, which nobody has read"),
                             ("a new installer", "calls install_glm5, which nobody has read"), ("no title", "no longer prints the title"), ("another title", "no longer prints the title"),
                             ("no size check", "no longer goes through model_fit_label"), ("no risk question", "no longer goes through confirm_risk"),
-                            ("another RAM line", "no longer says the RAM line this hook rewords"),
+                            ("another RAM line", "no longer says the RAM lines this hook rewords"),
+                            ("another reason in the RAM warning", "no longer says the RAM lines this hook rewords"), ("another RAM hint", "no longer says the RAM lines this hook rewords"),
+                            ("a RAM hint with a word more", "no longer says the RAM lines this hook rewords"),
+                            ("another RAM line of the check", "no longer says the RAM lines this hook rewords"),
+                            ("another start of that line", "no longer says the RAM lines this hook rewords"),
                             ("no --inspect", "no longer has the option --inspect"), ("no --family", "no longer has the option --family"),
                             ("no --update-tier", "no longer has the option --update-tier"), ("not a function", "not a function this hook can read"),
                             ("an installer with other parameters", "install_qwen4 no longer takes (a, family, ...)")):
@@ -2190,7 +2226,7 @@ class BakedCopy(unittest.TestCase):
         calls, wrapped = self.program["calls"], self.program["wrapped"]
         for name in ("main", "say", "menu_families", "feed_models_setup", "setup_images", "inkling_fetch_dflash2", "mac_setup", "intel_control_setup", "prepare_pack_only",
                      "mac_control_setup", "sycl_setup", "install_own_path", "install_hy4_flash", "install_ling32_air", "install_qwen4", "install_inkling2", "install_nemochonk",
-                     "model_fit_label", "confirm_risk"):
+                     "model_fit_label", "confirm_risk", "ok", "warn"):
             self.assertIn(name, wrapped)
         # where setup chooses a family by itself (a PC's menu, the Mac's Terminal setup) it asks for a name instead, and stops as upstream stops a setup:
         # exit code 1 and "Setup stopped", which is what tools/packaging/smoke_terminal.py looks for in the release build
@@ -2227,52 +2263,175 @@ class BakedCopy(unittest.TestCase):
                   "(Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI). Run `strata launch --plan` to see which sizes of this release's models fit this computer; "
                   "nothing is changed by it.")
 
+    #: upstream's RAM lines on a PC with 8 GB of RAM, word for word (setup.py's main(), v0.2.35): the warning before its question, the stop and its hint, and
+    #: the line that `--check` and a setup that goes on say ("low": what main() adds to it when its low-RAM mode fits). "pieces": how main() holds them
+    _RAM_WHY = (" GB: Strata keeps all of the model's experts in RAM (23-50 GB, whatever the GPU), so the OS will page them from disk. Expect it to be very slow, and it "
+                "may not start at all.")
+    _RAM_HINT = ("Strata keeps all of the model's experts in RAM (23-50 GB, whatever the GPU) and the GPU holds a copy of the most-used ones: it needs 32 GB of RAM or more "
+                 "(48 GB for the full model); --model NAME --yes installs one anyway")
+    UPSTREAMS_RAM = {"warning": "RAM: 8 GB - the smallest model (the Coder) needs about 32" + _RAM_WHY, "stop": "RAM: 8 GB - the smallest model (the Coder) needs about 32 GB",
+                     "hint": _RAM_HINT, "less": "RAM: 8 GB (less than the 32 GB the smallest model needs)", "low": "; the GPU's VRAM makes up for it (the low-RAM mode)",
+                     "pieces": [" GB - the smallest model (the Coder) needs about ", _RAM_WHY, _RAM_HINT, " GB (less than the ", " GB the smallest model needs)"]}
+    #: the same lines as a Wolf Terminal says them ({ram}: the PC's RAM; {low}: what main() adds for its low-RAM mode)
+    RAM_WARNING = ("RAM: {ram} GB - the smallest size of Strata's main engine needs about 32 GB, and setup judges this PC by that figure. The Wolf release does not offer the "
+                   "main engine's sizes, so this figure is not about its models: `strata launch --plan` judges this computer for this release's models and changes nothing.")
+    RAM_STOP = "RAM: {ram} GB - the smallest size of Strata's main engine needs about 32 GB, and setup stops here by that figure"
+    RAM_HINT = ("the Wolf release does not offer the main engine's sizes, so this figure is not about its models: `strata launch --plan` judges this computer for this "
+                "release's models and changes nothing; --model NAME --yes goes on with this setup anyway")
+    RAM_LESS = ("RAM: {ram} GB (less than the 32 GB the smallest size of Strata's main engine needs){low}. The Wolf release does not offer the main engine's sizes: "
+                "`strata launch --plan` judges this computer for this release's models.")
+    SETUP_STOPPED = "Setup stopped. Fix the item above and run it again - everything already done is kept and skipped."
+
     def test_4_the_place_setup_judges_another_models_size_stops_and_the_ram_line_names_no_model(self):
         """On a PC `setup.py --check` lists the sizes of upstream's main engine's models (22 Qwen sizes), also with --family inkling-2-mini: main()
         comes to that list before it sends a family to its own setup. And its RAM line says "the smallest model (the Coder)" before it looks at
-        the family. The hook stops at the place the first size is judged, and takes the name out where the RAM line is handed on."""
+        the family. The hook stops at the place the first size is judged, and no RAM line names a model the train leaves out."""
         calls = self.program["calls"]
         self.assertGreater(len(self.program["main_engine_sizes"]), 15)
         for name in [k for k in calls if k.startswith("size check")]:
             self.assertEqual((calls[name]["code"], calls[name]["said"], calls[name]["reached"]), ("exit 2", self.CHECK_STOP, []), name)
         self.assertEqual(len([k for k in calls if k.startswith("size check")]), 6)
         self.assertEqual(self.words.names_left_out(self.CHECK_STOP), [])
-        # the RAM line: upstream's own words hold the name; what is said and what goes to the event stream do not
-        self.assertEqual(self.program["ram_words"], [" GB - the smallest model (the Coder) needs about "])
-        said = calls["ram line"]["said"]
-        self.assertEqual(calls["ram line"]["code"], "exit 1", said)             # --yes alone keeps upstream's stop: that is upstream's rule, unchanged
-        self.assertIn("[!]  RAM: 8 GB - the smallest model needs about 32 GB: Strata keeps all of the model's experts in RAM", said)
-        self.assertIn("[X]  RAM: 8 GB - the smallest model needs about 32 GB\n", said)
-        self.assertIn("--model NAME --yes installs one anyway", said)
-        self.assertIn("Setup stopped.", said)
-        self.assertIsNone(calls["ram line, asked for"]["code"])                  # asked for explicitly: upstream goes on
-        events = self.program["ram_events"]
-        self.assertEqual([e["event"] for e in events], ["warning", "error", "warning", "warning"])
-        for text in (said, calls["ram line, asked for"]["said"], json.dumps(events)):
+        # the RAM lines: upstream's own words hold the name; what is said and what goes to the event stream do not
+        self.assertEqual(self.words.names_left_out(self.UPSTREAMS_RAM["warning"]), ["the Coder"])
+        said = [calls[k]["said"] for k in ("ram line", "ram line, asked for", "ram line of the check", "ram line of the check, low-RAM mode")]
+        for text in (*said, json.dumps(self.program["ram_events"])):
+            self.assertIn("RAM: 8 GB", text)
             self.assertEqual(self.words.names_left_out(text), [], text)
             self.assertNotIn("Coder", text)
-        self.assertEqual(events[1]["message"], "RAM: 8 GB - the smallest model needs about 32 GB")
-        self.assertEqual((calls["another risk"]["code"], calls["another risk"]["said"]), (None, "[!]  Q2_0 needs 38 GB"))      # every other question is upstream's, word for word
-        self.assertEqual(events[3]["message"], "Q2_0 needs 38 GB")
+
+    def test_4_the_ram_lines_of_a_pc_say_whose_figure_they_give(self):
+        """main() judges every PC's RAM by the smallest size of its main engine's models ("the smallest model needs about 32 GB"), also in a setup of
+        Inkling-2-Mini, whose smallest build is 10.47 GB. Wolf offers none of those sizes. So each of the lines says whose figure it is, and the
+        reader is sent to `strata launch --plan`, which judges the computer for the release's own models. Only the words change: upstream's stop
+        (exit code 1, "Setup stopped"), its question and its going on are as they were, on the screen and in the events of --output jsonl."""
+        calls, events = self.program["calls"], self.program["ram_events"]
+        warning, stop, less = self.RAM_WARNING.format(ram=8), self.RAM_STOP.format(ram=8), self.RAM_LESS.format(ram=8, low="")
+        # the pieces the hook rewords are upstream's own, as main() holds them, and the module's list is the same five
+        self.assertEqual(self.program["ram_in_main"], self.UPSTREAMS_RAM["pieces"])
+        self.assertEqual(self.program["ram_pieces"], self.UPSTREAMS_RAM["pieces"])
+        # --yes alone: upstream's stop, that is its rule
+        self.assertEqual(calls["ram line"]["code"], "exit 1", calls["ram line"]["said"])
+        self.assertEqual(calls["ram line"]["said"].splitlines(), ["[!]  " + warning, "", "  [X]  " + stop, "       " + self.RAM_HINT, "", self.SETUP_STOPPED])
+        # asked for explicitly (--model with --yes): upstream goes on, after the warning
+        self.assertEqual((calls["ram line, asked for"]["code"], calls["ram line, asked for"]["said"]), (None, "[!]  " + warning))
+        # the line `--check` says, and a setup that goes on: through warn(), or through ok() when upstream's low-RAM mode fits (its words stay where they were)
+        self.assertEqual((calls["ram line of the check"]["code"], calls["ram line of the check"]["said"]), (None, "[!]  " + less))
+        self.assertEqual(calls["ram line of the check, low-RAM mode"]["said"], "[ok] " + self.RAM_LESS.format(ram=8, low=self.UPSTREAMS_RAM["low"]))
+        # the event stream gets the same words
+        self.assertEqual(events, [{"schema_version": 1, "event": "warning", "message": warning},
+                                  {"schema_version": 1, "event": "error", "message": stop, "hint": self.RAM_HINT, "exit_code": 1},
+                                  {"schema_version": 1, "event": "warning", "message": warning},
+                                  {"schema_version": 1, "event": "warning", "message": "Q2_0 needs 38 GB"},
+                                  {"schema_version": 1, "event": "warning", "message": less},
+                                  {"schema_version": 1, "event": "ok", "message": self.RAM_LESS.format(ram=8, low=self.UPSTREAMS_RAM["low"])},
+                                  {"schema_version": 1, "event": "warning", "message": "less than 12 GB of VRAM: Strata will run, but most experts stay on the CPU and it will be slow"},
+                                  {"schema_version": 1, "event": "ok", "message": "RAM: 64 GB"}])
+        # every line says whose figure it is; all but the one-line stop (its hint follows it) say where the answer for this release is
+        for text in (warning, stop, self.RAM_HINT, less):
+            self.assertIn("main engine", text)
+            self.assertNotIn("the smallest model", text)
+        for text in (warning, self.RAM_HINT, less):
+            self.assertIn("`strata launch --plan` judges this computer for this release's models", text)
+        # every other question and line is upstream's, word for word
+        self.assertEqual((calls["another risk"]["code"], calls["another risk"]["said"]), (None, "[!]  Q2_0 needs 38 GB"))
+        self.assertEqual(calls["another warning"]["said"], "[!]  less than 12 GB of VRAM: Strata will run, but most experts stay on the CPU and it will be slow")
+        self.assertEqual(calls["another ok line"]["said"], "[ok] RAM: 64 GB")
+
+    #: the stand-in PC's child process when its RAM must read as too little on every system: /proc/meminfo is not read (main() then counts 0 GB), and no
+    #: connection is opened, whatever upstream's main() goes on to
+    PC_WITH_NO_RAM = ("import builtins, runpy, socket, sys\n"
+                      "real_open = builtins.open\n"
+                      "def open_but_not_meminfo(file, *args, **kwargs):\n"
+                      "    if str(file) == '/proc/meminfo':\n"
+                      "        raise OSError('the stand-in PC: its RAM is not read')\n"
+                      "    return real_open(file, *args, **kwargs)\n"
+                      "def no_network(*args, **kwargs):\n"
+                      "    raise OSError('the stand-in PC opens no connection')\n"
+                      "builtins.open = open_but_not_meminfo\n"
+                      "socket.socket.connect = socket.create_connection = no_network\n"
+                      "sys.platform = 'linux'; sys.argv[0] = 'setup.py'; runpy.run_path('setup.py', run_name='__main__')")
+
+    def pc(self, *line, no_ram: bool = False) -> tuple:
+        """(the ended process, its install folder): setup.py as the program it is, on a stand-in for a PC with an NVIDIA card. A stand-in nvidia-smi is
+        the only program on the path, and on a Mac the child is told that it runs on Linux (a stand-in for a PC, not a PC). `no_ram`: the PC's RAM
+        reads as 0 GB (PC_WITH_NO_RAM)."""
+        tools = self.work / "pc-path"
+        tools.mkdir(exist_ok=True)
+        (tools / "nvidia-smi").write_text("#!/bin/sh\necho '0, NVIDIA GeForce RTX 4090, 24564, 8.9, 580.65, 24000'\n", encoding="utf-8")
+        (tools / "nvidia-smi").chmod(0o755)
+        setup = ["setup.py"]
+        if no_ram:
+            setup = ["-c", self.PC_WITH_NO_RAM]
+        elif sys.platform == "darwin":
+            setup = ["-c", "import runpy, sys; sys.platform = 'linux'; sys.argv[0] = 'setup.py'; runpy.run_path('setup.py', run_name='__main__')"]
+        home, install = tempfile.mkdtemp(dir=self.work), tempfile.mkdtemp(dir=self.work)
+        done = self.child(*setup, *line, HOME=home, USERPROFILE=home, XDG_CONFIG_HOME=str(Path(home) / ".config"), XDG_STATE_HOME=str(Path(home) / ".local" / "state"),
+                          XDG_DATA_HOME=str(Path(home) / ".local" / "share"), PATH=str(tools), STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=install,
+                          HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9")
+        return done, install
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for nvidia-smi is a shell script; the train builds no Terminal for Windows")
+    def test_4_setup_on_a_pc_with_too_little_ram_says_whose_figure_stops_it(self):
+        """setup.py as the program it is, on the PC stand-in with a RAM that reads as 0 GB: upstream's main() runs and says its RAM lines itself. This
+        is the test that fails if upstream words them another way at the place it says them, or no longer says them through confirm_risk, ok
+        and warn. A setup of Inkling-2-Mini with --yes alone is stopped by the main engine's figure (upstream's rule, exit code 1, nothing
+        installed); what is said tells whose figure that is. `--check` says the line and ends as it does on every PC (CHECK_STOP, exit code 2)."""
+        warning, stop, less = self.RAM_WARNING.format(ram=0), self.RAM_STOP.format(ram=0), self.RAM_LESS.format(ram=0, low="")
+        for line in (["--setup", "--yes"], ["--setup", "--yes", "--family", INKLING]):
+            done, install = self.pc(*line, no_ram=True)
+            said = done.stdout + done.stderr
+            self.assertEqual(done.returncode, 1, (line, said[-3000:]))
+            self.assertIn("NVIDIA GeForce RTX 4090", said, line)
+            self.assertEqual([l for l in done.stdout.splitlines() if l.strip()][-4:], ["  [!]  " + warning, "  [X]  " + stop, "       " + self.RAM_HINT, self.SETUP_STOPPED], line)
+            self.assertNotIn("the smallest model", said, line)
+            self.assertNotIn("Traceback", said, line)
+            self.assertEqual(self.words.names_left_out(said), [], (line, said[-3000:]))
+            self.assertEqual(list(Path(install).iterdir()), [], line)              # nothing was set up
+        # the same stop as the app reads it: the events of --output jsonl
+        done, install = self.pc("--setup", "--yes", "--family", INKLING, "--output", "jsonl", no_ram=True)
+        events = [json.loads(l) for l in done.stdout.splitlines() if l.startswith("{")]
+        self.assertEqual(done.returncode, 1, (done.stdout + done.stderr)[-3000:])
+        self.assertEqual(events[-2:], [{"schema_version": 1, "event": "warning", "message": warning},
+                                       {"schema_version": 1, "event": "error", "message": stop, "hint": self.RAM_HINT, "exit_code": 1}])
+        self.assertEqual(self.words.names_left_out(done.stdout + done.stderr), [])
+        self.assertEqual(list(Path(install).iterdir()), [])
+        # `--check` only looks: the line, and then the stop at upstream's list of sizes
+        done, install = self.pc("--check", no_ram=True)
+        said = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 2, said[-3000:])
+        self.assertIn("  [!]  " + less, done.stdout.splitlines())
+        self.assertEqual(done.stdout.rstrip().splitlines()[-1].strip(), self.CHECK_STOP)
+        self.assertNotIn("the smallest model", said)
+        self.assertEqual(len([l for l in said.splitlines() if "RAM: " in l]), 1, said[-3000:])
+
+    def test_4_a_train_that_offers_a_size_of_the_main_engine_keeps_upstreams_ram_lines(self):
+        """The RAM lines are reworded because the train offers none of the main engine's sizes. For a train that offers one, the figure is a figure
+        of its own models: upstream's lines stay, and only the name of the one model is taken out where it was taken out before."""
+        policy = wolf()
+        policy["families"].append({"id": "qwen", "title": "A main engine family", "programs": ["strata"]})
+        policy["excluded"] = [f for f in policy["excluded"] if f != "qwen"]
+        kept = self.policy_file.read_bytes()
+        try:
+            self.policy_file.write_text(json.dumps(policy), encoding="utf-8")
+            got = self.result(RAM_LINES, json.dumps(self.UPSTREAMS_RAM))
+        finally:
+            self.policy_file.write_bytes(kept)
+        ram = self.UPSTREAMS_RAM
+        self.assertEqual(got["offered"], ["inkling-2-mini", "nemochonk", "qwen"])
+        self.assertEqual(got["stop"].splitlines(), ["  [!]  " + ram["warning"].replace(" (the Coder)", ""), "", "  [X]  " + ram["stop"].replace(" (the Coder)", ""),
+                                                    "       " + ram["hint"], "", self.SETUP_STOPPED, "exit 1"])
+        self.assertEqual(got["less"], "  [!]  " + ram["less"] + "\n")
+        self.assertEqual(got["low"], "  [ok] " + ram["less"] + ram["low"] + "\n")
 
     @unittest.skipIf(os.name == "nt", "the stand-in for nvidia-smi is a shell script; the train builds no Terminal for Windows")
     def test_4_check_on_a_pc_lists_no_size_of_another_model(self):
         """setup.py as the program it is, on a PC with an NVIDIA card: a stand-in nvidia-smi on the path, and on a Mac the child is told that it runs
         on Linux (a stand-in for a PC, not a PC). Upstream's main() runs: this is the test that fails if upstream moves its list of sizes away
         from the place the hook stops at."""
-        tools = self.work / "pc-path"
-        tools.mkdir(exist_ok=True)
-        (tools / "nvidia-smi").write_text("#!/bin/sh\necho '0, NVIDIA GeForce RTX 4090, 24564, 8.9, 580.65, 24000'\n", encoding="utf-8")
-        (tools / "nvidia-smi").chmod(0o755)
-        setup = ["setup.py"]
-        if sys.platform == "darwin":
-            setup = ["-c", "import runpy, sys; sys.platform = 'linux'; sys.argv[0] = 'setup.py'; runpy.run_path('setup.py', run_name='__main__')"]
         sizes = self.program["main_engine_sizes"]
         for line in (["--check"], ["--check", "--family", INKLING], ["--chec", "--fam", NEMOCHONK, "--model", "Ultra"]):
-            home, install = tempfile.mkdtemp(dir=self.work), tempfile.mkdtemp(dir=self.work)
-            done = self.child(*setup, *line, HOME=home, USERPROFILE=home, XDG_CONFIG_HOME=str(Path(home) / ".config"), XDG_STATE_HOME=str(Path(home) / ".local" / "state"),
-                              XDG_DATA_HOME=str(Path(home) / ".local" / "share"), PATH=str(tools), STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=install,
-                              HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9")
+            done, install = self.pc(*line)
             said = done.stdout + done.stderr
             self.assertIn("NVIDIA GeForce RTX 4090", said, line)                # the stand-in card was found: main() went on to its own check of the PC
             self.assertEqual(done.returncode, 2, (line, said[-3000:]))
@@ -2409,35 +2568,42 @@ class BakedCopy(unittest.TestCase):
         self.assertIn("is not a model of this Strata. This is the Wolf release", answers[5]["result"]["content"][0]["text"])       # nothing of the train's is installed
 
     def test_6_with_nothing_named_the_newest_model_of_the_train_is_started_not_the_newest_file(self):
-        """strata_start with no model named takes the most recently used run config. When that one is a model the train leaves out and an older
-        config is the train's, the train's is the one that is started: upstream is entered for it. Its files are missing here, so upstream's
-        answer is "refers to missing files" and no process is started."""
-        mine = "strata-inkling-2-mini-sq-15.json"
+        """strata_start with no model named takes the most recently used run config. When that one is a model the train leaves out and older
+        configs are the train's, the NEWEST of the train's is the one that is started: upstream is entered for it. Its files are missing here, so
+        upstream's answer is "refers to missing files" and no process is started. Two configs of the train are there, and the older one comes
+        first by its name, so neither the oldest file nor the first name is what is taken."""
+        mine, older = "strata-inkling-2-mini-sq-15.json", "strata-inkling-2-mini-sq-10.json"
         left = {"strata-qwen4-35b-a3b-compact.json": {"exe": "component:strata-q4-lite", "arch": "q4_lite", "model_name": "qwen4-35b-a3b-compact", "args": ["--native", "/m/Qwen4-35B-A3B-Compact.strata"]},
                 "strata-q2_0.json": {"exe": str(self.copy / "engine" / "strata"), "model_name": "qwen3.8-flash-next-q2_0", "args": ["--pack", "/m/q2_0.pack"]}}
         try:
             (self.copy / mine).write_text(json.dumps({"arch": "inkling2_loop", "exe": "component:strata-inkling", "model_name": "inkling-2-mini-sq-15",
                                                       "args": ["--native", str(self.work / "not-here" / "Inkling-2-Mini-SQ-15.strata")]}), encoding="utf-8")
+            (self.copy / older).write_text(json.dumps({"arch": "inkling2_loop", "exe": "component:strata-inkling", "model_name": "inkling-2-mini-sq-10",
+                                                       "args": ["--native", str(self.work / "not-here" / "Inkling-2-Mini-SQ-10.strata")]}), encoding="utf-8")
             old = (self.copy / mine).stat().st_mtime - 3600
             os.utime(self.copy / mine, (old, old))                # written an hour before the two left-out ones: it is not the newest file
+            os.utime(self.copy / older, (old - 3600, old - 3600))                # the train's other config, an hour older still
             for name, cfg in left.items():
                 (self.copy / name).write_text(json.dumps(cfg), encoding="utf-8")
             self.assertLess((self.copy / mine).stat().st_mtime, min((self.copy / name).stat().st_mtime for name in left))
+            self.assertLess((self.copy / older).stat().st_mtime, (self.copy / mine).stat().st_mtime)
+            self.assertLess(older, mine)
             answers = self.mcp([{"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}},
                                 {"id": 2, "method": "tools/call", "params": {"name": "strata_status", "arguments": {"hardware": False}}},
                                 {"id": 3, "method": "tools/call", "params": {"name": "strata_start", "arguments": {}}},
                                 {"id": 4, "method": "tools/call", "params": {"name": "strata_start", "arguments": {"model": "q2_0"}}}])
         finally:
-            for name in (mine, *left):
+            for name in (mine, older, *left):
                 (self.copy / name).unlink(missing_ok=True)
         status = json.loads(answers[2]["result"]["content"][0]["text"])["installed"]
-        self.assertEqual([row["config"] for row in status["models"]], [mine])
+        self.assertEqual([row["config"] for row in status["models"]], [mine, older])        # the train's two, newest first
         self.assertEqual(sorted(row["config"] for row in status["not_run_by_this_release"]), sorted(left))
         answer = answers[3]["result"]
         text = answer["content"][0]["text"]
         self.assertTrue(answer.get("isError"), answer)
-        self.assertIn(mine + " refers to missing files", text)                  # upstream's own answer, for the train's model
+        self.assertIn(mine + " refers to missing files", text)                  # upstream's own answer, for the newer of the train's two models
         self.assertIn("Inkling-2-Mini-SQ-15.strata", text)
+        self.assertNotIn("sq-10", text.lower())                                 # the older one was not the one upstream was entered for
         self.assertNotIn("is not a model of this Strata", text)
         self.assertEqual(self.words.names_left_out(text), [])
         self.assertIn("is not a model of this Strata. This is the Wolf release", answers[4]["result"]["content"][0]["text"])       # a left-out one by its name: refused as before

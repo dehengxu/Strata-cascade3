@@ -42,11 +42,16 @@ from strata_control import feed as feedmod, signing, train_policy  # noqa: E402
 UPSTREAM_KEY = "5d1bc23abbeffd0d"
 MBP_RTX_KEY = "e52bcd0bc55781a9"
 ROLLING = "https://github.com/kingdonb/Strata/releases/download/wolf"
+#: the page of that release: where a Wolf Terminal sends a person for another package
+ROLLING_PAGE = "https://github.com/kingdonb/Strata/releases/tag/wolf"
+PAGE_FILE = "terminal/strata_control/engine_component.py"
 WORKFLOW = REPO / ".github" / "workflows" / "fork-wolf-release.yml"
 GUIDE = "docs/TERMINAL_LAUNCH.md"
 CLI = "terminal/strata_cli/cli.py"
 #: the one line of the launch guide that names a model the train leaves out and stays: it is the name of a client app, not of a model to run
 CLIENT_APP = "the DeepSeek Harness"
+#: sizes and builds of left-out models that upstream's launch guide uses in examples; the policy's "not_named" list has makers' names only
+OTHER_SIZES = ("IQ3_XXS", "IQ3_S", "Q2_0", "Gyro-S", "Gyro-M")
 MAIN_GUARD = 'if __name__ == "__main__":'
 
 #: the real files a bake reads or writes, copied into a scratch tree with their paths (a few more ride along so that the owner/repository
@@ -341,18 +346,25 @@ class TrainFile(Scratch):
         self.assertEqual(sorted(self.train["package"]["replace"]), [GUIDE, CLI])
 
     def test_what_the_reworded_option_rows_say_is_what_the_code_does(self):
-        """Four rows of package.replace put sentences into the launch guide that say what --kv, --parallel and --drafting do for the train's two
-        models, and one names the spellings `strata models explain` takes. Each sentence was written from the code read here. When upstream
-        changes one of these facts this test fails, and the row in wolf.json is read again."""
+        """Rows of package.replace put sentences into the launch guide that say what --kv, --parallel, --mtp and --drafting do for the train's two
+        models, what the Parallel step offers, that the Auto drafter policy is not theirs, and which names `strata launch --preset`,
+        `strata models import` and `strata models explain` take. Each sentence was written from the code read here. When upstream changes one
+        of these facts this test fails, and the row in wolf.json is read again."""
         from serve import inkling_kind
         from strata_cli import models_explain
         from strata_cli.launch import runner, settings
-        from strata_control import inkling_family, inkling_fit, nemochonk_family, nemochonk_fit
+        from strata_control import drafting as main_drafting, inkling_family, inkling_fit, models, nemochonk_family, nemochonk_fit
         rows = dict(self.train["package"]["replace"][GUIDE])
         kv = rows[next(old for old in rows if old.startswith("Conversation memory format."))]
         parallel = rows[next(old for old in rows if old.startswith("Requests answered at the same time"))]
+        mtp = rows[next(old for old in rows if old.startswith("The draft layer."))]
         drafting = rows[next(old for old in rows if old.startswith("Which drafter guesses ahead."))]
         explain = rows[next(old for old in rows if "qwen/IQ3_S" in old)]
+        preset = rows[next(old for old in rows if old.startswith("strata launch --preset "))]
+        own_files = rows[next(old for old in rows if old.startswith("strata launch --model-path "))]
+        step = rows[next(old for old in rows if old.startswith('"fit to your card"'))]
+        policy_row = rows[next(old for old in rows if old.startswith("`--set draft-conf=off`"))]
+        imported = rows[next(old for old in rows if "Gyro-S" in old)]
         # --kv
         self.assertIn("Inkling-2-Mini takes `fp16` or `fp8`, and on an NVIDIA card also `k8v8` and `k8v4`.", kv)
         self.assertEqual(settings.inkling_kv_modes("cuda"), ("fp16", "fp8", "k8v8", "k8v4"))
@@ -362,10 +374,23 @@ class TrainFile(Scratch):
             for word in ("k8v8", "k8v4"):
                 self.assertEqual(settings.safe_inkling_kv(word, backend), ("fp8", True), (word, backend))
                 self.assertIn("using --kv fp8 instead", settings.inkling_kv_note(word, backend))
-        self.assertIn("Any other word is not a format of Inkling-2-Mini: the start says so and the engine keeps its own default.", kv)
-        for word in sorted(set(settings.KV_MODES) - set(settings.inkling_kv_modes("cuda"))):
-            self.assertEqual(settings.safe_inkling_kv(word, "cuda"), (None, False), word)
-            self.assertIn("so the engine's own default is used", settings.inkling_kv_note(word, "cuda"))
+        self.assertIn("The other words the option takes (`int8`, `q4_0`, `bf16`, `q8_0`) are not formats of Inkling-2-Mini: the start says so and the engine "
+                      "keeps its own default.", kv)
+        self.assertNotIn("Any other word", kv)                                       # a word outside the option's list is not such a word: it ends the command
+        others = [word for word in settings.KV_MODES if word not in settings.inkling_kv_modes("cuda")]
+        self.assertEqual(others, ["int8", "q4_0", "bf16", "q8_0"])                   # the four the sentence names, and no fifth
+        for backend in ("cuda", "hip", "sycl", "metal"):
+            for word in others:
+                self.assertEqual(settings.safe_inkling_kv(word, backend), (None, False), (word, backend))
+                self.assertIn("so the engine's own default is used", settings.inkling_kv_note(word, backend))
+        import argparse
+        from strata_cli.launch import cmd as launch_cmd
+        parser = argparse.ArgumentParser(prog="strata")
+        launch_cmd.add_parsers(parser.add_subparsers(dest="command"))
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as said:
+            parser.parse_args(["launch", "--kv", "q5"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("'q5' is not a memory format. Choose one of: int8, q4_0, k8v4, fp16, fp8, k8v8, bf16, q8_0.", said.getvalue())
         self.assertIn("NemoChonk's Ultra and Compact builds are started without `--kv`", kv)
         self.assertEqual(nemochonk_family.BUILDS, ("Ultra", "Compact"))
         self.assertNotIn("--kv", nemochonk_fit.PACK_ENGINE_FLAGS.values())
@@ -388,6 +413,54 @@ class TrainFile(Scratch):
         for card in (12.0, 24.0, 48.0):                                              # what launch takes when --parallel is not given: the card's table, or fewer
             table = settings.fit_parallel(card)
             self.assertIn(inkling_fit.launch_parallel("SQ-15", card, 64.0, 32768, table), range(1, table + 1), card)
+        # --mtp: NemoChonk's DMTP5 file, off unless asked for on a PC and on unless turned off on a Mac; nothing of an Inkling start reads it
+        self.assertIn("NemoChonk's drafter, DMTP5, a 1 GiB file beside the model.", mtp)
+        self.assertEqual(round(nemochonk_family.FILES[nemochonk_family.DMTP5_FILE][0] / 2 ** 30, 2), 1.0)
+        self.assertIn("`on` starts with it when the file is there, and `off` starts without it.", mtp)
+        self.assertIn("Default: on on a Mac, off elsewhere.", mtp)
+        self.assertEqual((nemochonk_family.DEFAULT_DMTP5, nemochonk_family.DEFAULT_DMTP5_METAL), (False, True))
+        self.assertEqual([nemochonk_family.default_dmtp5(b) for b in ("metal", "cuda", "hip", "sycl", None)], [True, False, False, False, False])
+        home = self.folder("dmtp5")
+        pack, shard = home / nemochonk_family.MODEL_FILES["Ultra"], home / nemochonk_family.DMTP5_FILE
+
+        def start(backend, word):
+            base = {"exe": "component:strata-nemochonk", "arch": "nemochonk", "backend": backend, "model_name": "nemochonk-ultra", "args": ["--model", str(pack), "--ctx", "4096"]}
+            cfg = runner.derive_config(base, settings.LaunchSettings(family="nemochonk", mtp=word), bool_flags=frozenset())
+            return ("--dmtp5" in cfg["args"], cfg.get(nemochonk_family.DMTP5_CONFIG_KEY))
+        self.assertEqual(nemochonk_fit.PACK_ENGINE_FLAGS["dmtp5"], "--dmtp5")
+        with mock.patch.dict(nemochonk_family.FILES, {nemochonk_family.DMTP5_FILE: (3, None)}):     # (a stand-in of 3 bytes for the 1 GiB file)
+            for backend in ("cuda", "hip", "metal"):                                 # no file beside the model: no drafter, whatever is asked for
+                for word in (None, "on", "off", "auto"):
+                    self.assertEqual(start(backend, word), (False, None), (backend, word))
+            shard.write_bytes(b"abc")
+            self.assertEqual(nemochonk_family.companion_of(pack, nemochonk_family.DMTP5_FILE), shard)   # "beside the model": the model file's own folder
+            for backend in ("cuda", "hip"):                                          # a PC: only `on` brings it in
+                self.assertEqual(start(backend, "on"), (True, str(shard)), backend)
+                for word in (None, "auto", "off"):
+                    self.assertEqual(start(backend, word), (False, None), (backend, word))
+            for word in (None, "auto", "on"):                                        # a Mac: in unless `off` (its server writes --spec-pack from the key)
+                self.assertEqual(start("metal", word), (False, str(shard)), word)
+            self.assertEqual(start("metal", "off"), (False, None))
+
+        def plan_line(family, word):
+            one = object.__new__(runner.Runner)
+            one.s = settings.LaunchSettings(family=family, mtp=word)
+            return one.drafting_plan_line()
+        with mock.patch.object(runner.Runner, "nemochonk_on_mac", return_value=False):
+            self.assertEqual([plan_line("nemochonk", w) for w in (None, "off", "on")],
+                             ["Drafting: off (--mtp on turns it on)", "Drafting: off (--mtp on turns it on)", "Drafting: DMTP5 (on; downloads a 1 GiB file)"])
+        with mock.patch.object(runner.Runner, "nemochonk_on_mac", return_value=True):
+            self.assertEqual([plan_line("nemochonk", w) for w in (None, "off")],
+                             ["Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)", "Drafting: off (--mtp on turns it on)"])
+        self.assertIn("It changes nothing for Inkling-2-Mini: `--drafting` chooses that model's drafter.", mtp)
+        inkling = {"exe": "component:strata-inkling", "arch": "inkling2_loop", "backend": "cuda", "model_name": "inkling-2-mini-sq-15",
+                   "args": ["--native", "/models/Inkling-2-Mini-SQ-15.strata"]}
+        starts = [runner.derive_config(dict(inkling), settings.LaunchSettings(family="inkling-2-mini", mtp=word), bool_flags=frozenset()) for word in (None, "on", "off", "auto")]
+        self.assertEqual(starts[1:], starts[:1] * 3)                                 # the same run config with and without the option
+        self.assertEqual(starts[0]["args"], inkling["args"])
+        self.assertEqual({plan_line("inkling-2-mini", word) for word in (None, "on", "off", "auto")}, {"Drafting: DFlash 2 (a file beside the model)"})
+        without = runner.derive_config(dict(inkling), settings.LaunchSettings(family="inkling-2-mini", drafting="off"), bool_flags=frozenset())
+        self.assertEqual(without["args"][-2:], ["--draft", "off"])                   # ... and what does change an Inkling start is --drafting
         # --drafting
         self.assertIn("Inkling-2-Mini has one drafter, DFlash 2, a file beside the model.", drafting)
         self.assertEqual(inkling_family.DEFAULT_DRAFTER, "dflash2")
@@ -417,10 +490,48 @@ class TrainFile(Scratch):
         self.assertEqual(explain, "(`SQ-15`, `sq-15` or `inkling-2-mini/SQ-15`)")
         self.assertIn("SQ-15", inkling_fit.build_names())
         self.assertEqual(models_explain._parse("inkling-2-mini/SQ-15", None), ("inkling-2-mini", "SQ-15"))
+        # the two examples under "Flags": a preset as launch names it by itself (the size, then the context), and a folder of the person's own
+        self.assertEqual(preset, 'strata launch --preset "SQ-15 128K"    ')
+        self.assertEqual(f"SQ-15 {settings.context_label(settings.parse_context('128k'))}", "SQ-15 128K")
+        launch_source = (ROOT / "strata_cli" / "launch" / "cmd.py").read_text(encoding="utf-8")
+        self.assertIn("""s.name = S.unnamed_hy4_gguf_name(s) or f"{s.model or 'model'} {S.context_label(s.context)}\"""", launch_source)
+        self.assertEqual(own_files, "strata launch --model-path /data/models/SQ-15 --no-tui    ")
+        for old, new in ((o, n) for o, n in rows.items() if n in (preset, own_files)):
+            self.assertEqual(len(old), len(new), old)                                # the comment after the command stays in its column
+        # the Parallel step of the screens: the numbers it offers per family, and no drafter rule of the main engine
+        self.assertEqual(step, '"fit to your card" or a number (Inkling-2-Mini: 1, 4, 8, 32 or 64; NemoChonk: 1 to 4, though it answers one at a time), with a warning')
+        screens = (ROOT / "strata_cli" / "launch" / "screens.py").read_text(encoding="utf-8")
+        screen = screens[screens.index("\nclass ParallelScreen(Base):"):]
+        screen = screen[:screen.index("\nclass ", 1)]
+        self.assertEqual(re.findall(r"^ +choices = \(([^)\n]*)\)$", screen, re.M), ["1, 4, 8, 32, 64", "1, 2, 3, 4"])
+        branch = screen.index("\n        if is_inkling:\n")                           # the first numbers are Inkling's, the others every other family's
+        self.assertLess(branch, screen.index("choices = (1, 4, 8, 32, 64)"))
+        self.assertLess(screen.index("choices = (1, 4, 8, 32, 64)"), screen.index("\n        else:\n", branch))
+        self.assertLess(screen.index("\n        else:\n", branch), screen.index("choices = (1, 2, 3, 4)"))
+        self.assertEqual(settings.max_parallel("nemochonk"), 1)
+        for family, name, args in (("inkling-2-mini", "inkling-2-mini-sq-15", ["--native", "/m/x.strata"]), ("nemochonk", "nemochonk-ultra", ["--model", "/m/x.strata"])):
+            for mode in ("dflash2", "auto", None):                                   # "one when the DFlash2 drafter is used" was the main engine's rule: it holds for neither
+                for backend in ("cuda", "hip", "sycl", "metal"):
+                    self.assertIs(main_drafting.wants_one_request(mode, model_name=name, family=family, backend=backend, archs=["89"], args=args), False, (family, mode, backend))
+        # the sentence after the Auto drafter policy: the server hands the train's two models to their own modules before that policy is asked
+        self.assertEqual(policy_row, "Inkling-2-Mini and NemoChonk do not go through this policy: their engines take their own options. To start without a drafter, "
+                                     "use `--drafting off` for Inkling-2-Mini and `--mtp off` for NemoChonk.")
+        server = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+        body = server[server.index("\ndef engine_args(cfg: dict"):]
+        body = body[:body.index("\ndef ", 1)]
+        self.assertEqual(body.count("drafting.apply("), 1)
+        for own in ("    if inkling_kind.is_inkling(cfg):", "        return inkling_kind.engine_args(cfg, exe, announce=announce)\n",
+                    "    if nemochonk_kind.is_nemochonk(cfg):", "        return nemochonk_kind.engine_args(cfg, exe, announce=announce)\n"):
+            self.assertEqual(body.count(own), 1, own)
+            self.assertLess(body.index(own), body.index("drafting.apply("), own)
+        # `strata models import`: upstream's plan knows the Gyro files by name, and the train leaves that family out
+        self.assertEqual(imported, "recognises every file set setup")
+        self.assertLessEqual({"gyro/Gyro-S", "gyro/Gyro-M"}, set(models.SUPPORTED_SELECTIONS))
+        self.assertIn("gyro", fr.load_policy(self.train)[1]["excluded"])
 
     def test_every_file_the_audit_reads_from_an_archive_is_in_a_control_package(self):
         # package_terminal.py's own tables, read as data: a hooked file that is not packed would be a hook that never ships
-        for rel in dict.fromkeys(hook_files() + (fr.POLICY_MODULE, fr.KEYS_FILE, "terminal/strata_cli/update_cmd.py", GUIDE)
+        for rel in dict.fromkeys(hook_files() + (fr.POLICY_MODULE, fr.KEYS_FILE, "terminal/strata_cli/update_cmd.py", fr.RELEASES_PAGE_SITE[0], GUIDE)
                                  + tuple(site for site, _, _ in fr.CHANNEL_SITES) + fr.TRAIN_READ_DOCS + tuple(self.train["package"]["sources"])
                                  + tuple(self.train["package"]["keep"])):
             with self.subTest(file=rel):
@@ -476,6 +587,26 @@ class BakeTrain(Scratch):
         self.assertIn(f"irm -TimeoutSec 120 {ROLLING}/install.ps1 | iex", self.text(GUIDE))
         self.assertIn(f'PREBUILT_URL = "{ROLLING}/"', self.text("terminal/setup.py"))
         self.assertIn('REPO = "kingdonb/Strata"', self.text("terminal/setup.py"))
+
+    def test_the_releases_page_a_terminal_names_is_the_rolling_releases_own(self):
+        """A Terminal names one releases page, in two sentences that send a person to "download the ... version" (engine_component.wrong_make_notice
+        and updater.make_guard). The owner/repository replace alone makes it the fork's whole list, where the mbp.rtx installers come first. A
+        train's bake writes the page of its rolling release, built from the train file's repository and rolling tag."""
+        self.assertEqual(fr.RELEASES_PAGE_SITE, (PAGE_FILE, "RELEASES_URL"))
+        self.assertEqual(fr.rolling_page(self.train), ROLLING_PAGE)
+        self.assertEqual(fr.rolling_page({"release": {"repository": "someone/Else", "rolling_tag": "fox"}}), "https://github.com/someone/Else/releases/tag/fox")
+        self.assertEqual(self.before[PAGE_FILE].count(b'RELEASES_URL = "https://github.com/Niko1221/Strata/releases"'), 1)
+        self.assertEqual(self.after[PAGE_FILE], self.before[PAGE_FILE].replace(b'RELEASES_URL = "https://github.com/Niko1221/Strata/releases"',
+                                                                               f'RELEASES_URL = "{ROLLING_PAGE}"'.encode()).replace(b"Niko1221/Strata", b"kingdonb/Strata"))
+        scope: dict = {}
+        exec(compile(next(line for line in self.text(PAGE_FILE).splitlines() if line.startswith("RELEASES_URL = ")), PAGE_FILE, "exec"), scope)   # the line as Python reads it
+        self.assertEqual(scope["RELEASES_URL"], ROLLING_PAGE)
+        self.assertIn("{RELEASES_URL}", self.text(PAGE_FILE))                       # the two sentences take the address from that one name
+        self.assertIn("{ec.RELEASES_URL}", self.text("terminal/strata_control/updater.py"))
+        whole_list = re.compile(rb"github\.com/[A-Za-z0-9_.-]+/Strata/releases(?!/[\w-]|[\w-])")
+        for rel, data in self.after.items():                                         # and no baked file names a whole list of releases any more
+            if rel.startswith(("terminal/", "docs/", "tools/packaging/install.")) and not rel.startswith(fr.DATA_DIR + "/"):
+                self.assertIsNone(whole_list.search(data), rel)
 
     def test_no_baked_file_names_upstream_or_a_latest_release(self):
         baked = [rel for rel in self.after if rel.startswith(("terminal/strata_cli/", "terminal/strata_control/", "terminal/serve/")) and not rel.endswith(".json")]
@@ -594,12 +725,16 @@ class BakeTrain(Scratch):
 
     def test_the_guide_in_the_package_names_no_model_the_policy_says_is_not_named(self):
         """The guide's sentences about --kv, --parallel and --drafting and its `strata models explain` example named Qwen3.6, Ornith, the Qwen engine,
-        Hy4-Flash and Qwen3.8-Flash-Next. The bake rewrites them. What is read here is the policy's own list of names (not_named) and "Flash-Next";
-        the bake itself checks commands only, never the other words. One line stays: a client app's name."""
+        Hy4-Flash and Qwen3.8-Flash-Next, and its examples named sizes of theirs (a preset "IQ3_XXS 128K", a folder IQ3_XXS, the Gyro-S and Gyro-M
+        files) and the main engine's DFlash2 drafter. The bake rewrites them. What is read here is the policy's own list of names (not_named),
+        "Flash-Next" and those sizes; the bake itself checks commands only, never the other words. One line stays: a client app's name."""
         _, policy = fr.load_policy(self.train)
-        names = [*policy["not_named"], "Flash-Next"]
+        names = [*policy["not_named"], "Flash-Next", *OTHER_SIZES]
         holds = lambda text: [line for line in text.splitlines() if any(name.lower() in line.lower() for name in names)]  # noqa: E731
-        self.assertGreaterEqual(len(holds(self.before[GUIDE].decode("utf-8"))), 10)   # (the tree's own guide does name them: the check below can fail)
+        self.assertGreaterEqual(len(holds(self.before[GUIDE].decode("utf-8"))), 13)   # (the tree's own guide does name them: the check below can fail)
+        self.assertEqual([name for name in OTHER_SIZES if name.lower() not in self.before[GUIDE].decode("utf-8").lower()], [])   # (each is in upstream's page today)
+        self.assertNotIn("DFlash2", self.text(GUIDE))                                # the main engine's drafter, as upstream writes it; Inkling's is "DFlash 2"
+        self.assertEqual(self.before[GUIDE].count(b"DFlash2"), 3)                    # (the Parallel step, the --parallel row, the Auto drafter policy)
         left = holds(self.text(GUIDE))
         self.assertEqual(len(left), 1, left)
         self.assertIn(CLIENT_APP, left[0])
@@ -750,7 +885,9 @@ class BakeStops(Scratch):
                      "def verify_and_parse(p, sig):\n    return 1\nverify_and_parse(p, sig)\n"):            # feed.py's own call of its own function
             with self.subTest(source=fine):
                 self.assertEqual(reads(fine), [])
-        deep = "x = " + " + ".join(["'a'"] * 3000) + "\nfeedmod.fetch(s, k)\n"            # an expression deeper than the recursion limit, as setup.py has
+        # an expression deeper than the recursion limit, as setup.py has (and no deeper than that needs: Python's own parser gives up on a much
+        # deeper one, at a depth that differs by system)
+        deep = "x = " + " + ".join(["'a'"] * (sys.getrecursionlimit() + 200)) + "\nfeedmod.fetch(s, k)\n"
         self.assertEqual(reads(deep), [("", 2)])
         with self.assertRaises(SystemExit) as stop:
             reads("feedmod.fetch(s, k)\ndef broken(:\n")
@@ -768,6 +905,35 @@ class BakeStops(Scratch):
         tree = self.tree()
         (tree / "terminal" / "data" / "nemochonk-sources.json").write_text(json.dumps({"note": "x", "released": True, "sources": [{"base": "https://www.modelscope.cn/x"}]}))
         self.stops(tree, "nowhere to download from")
+
+    def test_a_row_that_breaks_a_program_stops_the_bake(self):
+        # package.replace may name a Python file (the help of `strata install`). A row whose new text ends the string early leaves a file that
+        # does not compile: the bake says so and writes nothing. Without the check it wrote the file, and the package's own start found it.
+        rows = self.train["package"]["replace"]
+        old, new = rows[CLI][0]
+        broken = {**rows, CLI: [[old, new.replace("--family inkling-2-mini", '"--family inkling-2-mini"')]]}
+        tree = self.tree()
+        self.stops(tree, CLI + " is not valid Python after the train's package.replace rows (line ", "nothing was written", train=self.with_package(replace=broken))
+        with self.assertRaises(SystemExit) as stop:
+            fr._compiles("x.py", b"def broken(:\n", "after the train's package.replace rows")
+        self.assertEqual(str(stop.exception), "x.py is not valid Python after the train's package.replace rows (line 1: invalid syntax); nothing was written")
+        self.assertIn(CLI, self.bake(tree))                                          # the same tree bakes with the train's own rows
+
+    def test_a_releases_page_that_moved_or_a_second_one_stops_the_bake(self):
+        tree = self.tree()
+        page = tree / PAGE_FILE
+        page.write_bytes(page.read_bytes().replace(b'RELEASES_URL = "https://', b'RELEASES_URL: str = "https://'))
+        self.stops(tree, 'bake expected `RELEASES_URL = "https://github.com/kingdonb/Strata/releases"` once in ' + PAGE_FILE + " and found it 0 times",
+                   "update RELEASES_PAGE_SITE in tools/fork/fork_release.py")
+        tree = self.tree()                                                           # the whole list of releases, named in one more place
+        append(tree / "terminal" / "strata_cli" / "update_cmd.py", '\nHELP = "Other versions: https://github.com/Niko1221/Strata/releases."\n')
+        self.stops(tree, "terminal/strata_cli/update_cmd.py still names the repository's whole releases page after the bake", ROLLING_PAGE)
+        tree = self.tree()                                                           # the same page written with a slash at its end
+        append(tree / "terminal" / "strata_cli" / "update_cmd.py", '\nHELP = "Other versions: https://github.com/Niko1221/Strata/releases/"\n')
+        self.stops(tree, "terminal/strata_cli/update_cmd.py still names the repository's whole releases page after the bake", ROLLING_PAGE)
+        tree = self.tree()                                                           # a release's own files and a tag's page are not the whole list
+        append(tree / "terminal" / "strata_cli" / "update_cmd.py", '\nNOTES = "https://github.com/Niko1221/Strata/releases/tag/v0.2.35"\n')
+        self.assertIn("terminal/strata_cli/update_cmd.py", self.bake(tree))
 
     def test_a_latest_release_address_written_in_another_way_stops_the_bake(self):
         tree = self.tree()
@@ -1453,6 +1619,19 @@ class Audit(Release):
         unhooked = [rel for rel in unbaked if "terminal/" + rel in hook_files()]     # none today; a place the table gains later loses its hook here too
         self.assertEqual(len(found), 2 * (len(unbaked) + len(unhooked)), found)      # the same lines for the Mac's archive, and nothing else
         self.one_problem(self.build("notarchive", extra={"strata.py.txt": b"x"}, without=("strata.py",)), "cannot be read as a Control archive (ValueError: no strata.py at its top)")
+
+    def test_an_archive_that_sends_a_person_to_the_whole_list_of_releases_is_refused(self):
+        # the releases page a Terminal names: upstream's own file, and the file as the other train's bake leaves it (the fork's whole list)
+        packed = PAGE_FILE[len("terminal/"):]
+        baked = (self.tree / PAGE_FILE).read_bytes()
+        self.assertEqual(baked.count(f'RELEASES_URL = "{ROLLING_PAGE}"'.encode()), 1)
+        whole = baked.replace(f'RELEASES_URL = "{ROLLING_PAGE}"'.encode(), b'RELEASES_URL = "https://github.com/kingdonb/Strata/releases"')
+        for name, change in (("upstreampage", {"unbaked": (packed,)}), ("wholelist", {"extra": {packed: whole}}), ("nopagefile", {"without": (packed,)})):
+            with self.subTest(case=name):
+                found = self.problems(self.build(name, **change))
+                for archive in ("strata-control-0.9.9-linux-x86_64.tar.gz", "strata-control-0.9.9-macos-arm64.tar.gz"):
+                    self.assertIn(f"{archive} does not send a person to {ROLLING_PAGE} for another package ({packed})", found)
+                self.assertEqual(len(found), 2, found)
 
     def test_an_archive_whose_policy_nothing_reads_is_refused(self):
         # the policy file alone enforces nothing: the module reads it, and the one-line hooks make upstream's files ask the module

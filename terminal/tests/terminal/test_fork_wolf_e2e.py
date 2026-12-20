@@ -56,6 +56,7 @@ from strata_control import train_policy as tree_policy  # noqa: E402  (the tree 
 UPSTREAM_KEY = "5d1bc23abbeffd0d"
 MBP_RTX_KEY = "e52bcd0bc55781a9"
 ROLLING = "https://github.com/kingdonb/Strata/releases/download/wolf"
+ROLLING_PAGE = "https://github.com/kingdonb/Strata/releases/tag/wolf"
 LATEST = "https://github.com/kingdonb/Strata/releases/latest/download"
 INKLING, NEMOCHONK = "inkling-2-mini", "nemochonk"
 #: where Inkling-2-Mini's DFlash 2 drafter comes from: upstream's re-quantised copy, and the original of Inco AI, Inc. The Wolf policy lists both
@@ -567,6 +568,19 @@ class WolfEndToEnd(unittest.TestCase):
             if rel.startswith(("terminal/", "docs/", "tools/packaging/install.")):
                 for owner in ("Niko1221", "kingdonb"):                               # no releases/latest of upstream's or of the fork's
                     self.assertNotIn(f"github.com/{owner}/Strata/releases/latest", body, rel)
+                self.assertIsNone(re.search(r"github\.com/(Niko1221|kingdonb)/Strata/releases(?!/[\w-]|[\w-])", body), rel)     # ... and no whole list of releases
+
+    def test_the_releases_page_a_person_is_sent_to_is_the_rolling_releases_own(self):
+        """Two sentences of a Terminal send a person to a releases page for another package. In a Wolf Terminal it is the rolling release's page:
+        the fork's whole list shows the mbp.rtx installers first. The baked copy's own module is asked for the sentence."""
+        page = "terminal/strata_control/engine_component.py"
+        self.assertIn(b'RELEASES_URL = "https://github.com/Niko1221/Strata/releases"\n', self.pristine[page].replace(b"\r\n", b"\n"))
+        self.assertIn(f'RELEASES_URL = "{ROLLING_PAGE}"\n'.encode(), self.baked[page].replace(b"\r\n", b"\n"))
+        self.assertIn(b'RELEASES_URL = "https://github.com/kingdonb/Strata/releases"\n', self.plain_baked[page].replace(b"\r\n", b"\n"))   # the other train: as it was
+        said = self.program("-c", "from strata_control import engine_component as ec; print(ec.RELEASES_URL); print(ec.wrong_make_notice('cuda', (), 'hip'))")
+        self.assertEqual(said.returncode, 0, said.stderr[-1500:])
+        self.assertEqual(said.stdout.splitlines(), [ROLLING_PAGE, f"This Strata is for NVIDIA cards. Your PC has an AMD card: download the AMD version from {ROLLING_PAGE}"])
+        self.assertIn("{ec.RELEASES_URL}", self.baked["terminal/strata_control/updater.py"].decode("utf-8"))       # the updater's sentence takes the same name
 
     def test_the_keys_are_upstreams_and_the_trains_never_the_mbp_rtx_key(self):
         keys = json.loads(self.baked[fr.KEYS_FILE])
@@ -863,10 +877,16 @@ class WolfEndToEnd(unittest.TestCase):
             self.assertTrue(done.stderr.startswith("[strata] Not downloaded: " + why), done.stderr)
             self.assertIn("is not part of the Wolf release of Strata", done.stderr, spec)
 
+    def policy_words(self) -> list:
+        """The policy's own list of names a Wolf Terminal does not say (wolf.policy.json "not_named"), as the baked copy carries it."""
+        words = json.loads(self.baked[fr.POLICY_FILE])["not_named"]
+        self.assertLessEqual({"Qwen", "Hy4", "Ling-3", "DeepSeek", "Ornith", "the Coder"}, set(words))   # (the list is there: the checks that use it can fail)
+        return words
+
     def left_out_names_in(self, text: str) -> list:
         """The names of the models the train leaves out that this text holds, in any letter case: this file's list and the policy's own."""
         low = text.lower()
-        return [word for word in dict.fromkeys([*LEFT_OUT_NAMES, *json.loads(self.baked[fr.POLICY_FILE]).get("not_named", [])]) if word.lower() in low]
+        return [word for word in dict.fromkeys([*LEFT_OUT_NAMES, *self.policy_words()]) if word.lower() in low]
 
     def test_what_the_mcp_server_gives_an_assistant_names_the_trains_models_and_no_other(self):
         """An assistant reads the server's instructions, its tools and the model table before it does anything. The server is started as a program
@@ -1025,7 +1045,7 @@ class WolfEndToEnd(unittest.TestCase):
             self.assertEqual(done.returncode, 1, said[-2000:])
             self.assertIn("setup stopped", said.lower())                             # smoke_terminal.py: "install stops without a keyboard"
             self.assertIn(NAME_THE_MODEL, said)
-            self.assertNotIn("Qwen", said)
+            self.assertEqual(self.left_out_names_in(said), [], said[-3000:])         # no name of a model the train leaves out: this file's list and the policy's "not_named"
         refused = run("setup.py", "--setup", "--family", "qwen", "--model", "q2_0", "--yes", cwd=self.wolf / "terminal", timeout=120, **env)
         self.assertEqual(refused.returncode, 2, refused.stdout[-2000:])
         self.assertIn("The model family qwen is not part of the Wolf release of Strata", refused.stdout)
@@ -1049,7 +1069,11 @@ class WolfEndToEnd(unittest.TestCase):
             self.assertEqual(done.returncode, 1, said[-2000:])
             self.assertIn("setup stopped", said.lower())                             # smoke_terminal.py: "install stops without a keyboard"
             self.assertIn("Strata - the Wolf release on a normal PC", said)
-            self.assertNotIn("Qwen", said)
+            # No name of a model the train leaves out: this file's list and every word of the policy's "not_named". Upstream's sentence for an
+            # ARM64 PC (a DGX Spark) names the models it was tested with. Only the Mac stand-in gets it: the train builds no Terminal for ARM64
+            # Linux (tools/fork/trains/wolf.json "control"), so that one line is left out there, as in test_fork_train_policy.py.
+            rest = "\n".join(l for l in said.splitlines() if not (sys.platform == "darwin" and l.lstrip().startswith("[!]  ARM64 CPU")))
+            self.assertEqual(self.left_out_names_in(rest), [], rest[-3000:])
             if "no NVIDIA GPU found" in said:
                 self.assertEqual(list(install.iterdir()), [])                        # nothing was written where setup installs
             else:
@@ -1066,7 +1090,7 @@ class WolfEndToEnd(unittest.TestCase):
         plain, before = self.plain_baked, self.pristine
         self.assertEqual(sorted(plain), sorted(before))                              # no file added (no policy file), none removed
         self.assertNotIn(fr.POLICY_FILE, plain)
-        said = [line[len("baked "):] for line in self.plain_bake.stdout.splitlines()]
+        said = [line[len("baked "):].replace("\\", "/") for line in self.plain_bake.stdout.splitlines()]     # (the plain bake prints a path as the system writes it)
         changed = sorted(rel for rel in plain if plain[rel] != before[rel])
         self.assertEqual(sorted(said), changed)
         self.assertIn(fr.KEYS_FILE, changed)
