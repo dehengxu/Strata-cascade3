@@ -600,6 +600,47 @@ cudaError_t C3GpuEngine::reset_slot(int slot, cudaStream_t stream) {
     return cudaSuccess;
 }
 
+cudaError_t C3GpuEngine::save_slot_states(int slot, float* dst_conv, float* dst_ssm,
+                                          cudaStream_t stream) {
+    using D = C3Mamba2Dims;
+    if (!inited_ || stream == nullptr || dst_conv == nullptr || dst_ssm == nullptr)
+        return cudaErrorInvalidValue;
+    if (slot < 0 || slot >= cfg_.n_slots) return cudaErrorInvalidValue;
+    const size_t base = (size_t)slot * (size_t)n_mamba_;
+    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+        dst_conv, d_mamba_conv_ + base * (size_t)D::kConvStatePerSlot,
+        (size_t)n_mamba_ * (size_t)D::kConvStatePerSlot * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream));
+    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+        dst_ssm, d_mamba_ssm_ + base * (size_t)D::kSsmStatePerSlot,
+        (size_t)n_mamba_ * (size_t)D::kSsmStatePerSlot * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream));
+    return cudaStreamSynchronize(stream);
+}
+
+cudaError_t C3GpuEngine::restore_slot_states(int slot, const float* src_conv, const float* src_ssm,
+                                             cudaStream_t stream) {
+    using D = C3Mamba2Dims;
+    if (!inited_ || stream == nullptr || src_conv == nullptr || src_ssm == nullptr)
+        return cudaErrorInvalidValue;
+    if (slot < 0 || slot >= cfg_.n_slots) return cudaErrorInvalidValue;
+    const size_t base = (size_t)slot * (size_t)n_mamba_;
+    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+        d_mamba_conv_ + base * (size_t)D::kConvStatePerSlot, src_conv,
+        (size_t)n_mamba_ * (size_t)D::kConvStatePerSlot * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream));
+    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+        d_mamba_ssm_ + base * (size_t)D::kSsmStatePerSlot, src_ssm,
+        (size_t)n_mamba_ * (size_t)D::kSsmStatePerSlot * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream));
+    return cudaStreamSynchronize(stream);
+}
+
+void C3GpuEngine::set_kv_pos(int slot, int pos) {
+    if (slot < 0 || slot >= cfg_.n_slots || pos < 0) return;
+    kv_pos_[(size_t)slot] = pos;
+}
+
 cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaStream_t stream,
                                     bool need_logits) {
     using D = C3Mamba2Dims;
