@@ -40,11 +40,11 @@ jobs:
     runs-on: ${{ (matrix.platform == 'macos-arm64' && inputs.mac_runner == 'self') && fromJSON('["self-hosted", "macOS", "ARM64", "strata-fork-mac"]') || matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       # actions/setup-python installs macOS Python as a package with sudo, which the owner's runner user must not have
       # (docs/MAC_RUNNER.md). There, uv installs a standalone Python 3.12 into the job's own folders instead. The host
       # Python only runs the build scripts; the package bundles its own runtime (package_terminal.py).
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         if: ${{ !(matrix.platform == 'macos-arm64' && inputs.mac_runner == 'self') }}
         with:
           python-version: '3.12'
@@ -71,7 +71,7 @@ jobs:
           cp tools/packaging/install.sh tools/packaging/install.ps1 "$RUNNER_TEMP/release/"
           ls -l "$RUNNER_TEMP/release/control"
           cat "$RUNNER_TEMP"/release/control/*.entry.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: fork-control-${{ matrix.platform }}
           path: ${{ runner.temp }}/release
