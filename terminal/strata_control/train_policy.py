@@ -1093,7 +1093,7 @@ _SETUP_PLACES = ("menu_families", "mac_setup", "mac_control_setup", "sycl_setup"
 #: install_<family>(a, family, ...).  A name main() calls that is not in this list stops the hook: a new path has to be read first.
 _SETUP_REVIEWED = ("feed_models_setup", "intel_control_setup", "ling32_intel_setup", "nemochonk_intel_setup", "mac_control_setup", "mac_hy4_setup", "mac_inkling_setup",
                    "mac_ling32_setup", "mac_nemochonk_setup", "mac_qwen4_setup", "mac_setup", "sycl_setup", "install_own_path", "install_hy4_flash", "install_inkling2",
-                   "install_ling32_air", "install_nemochonk", "install_qwen4")
+                   "install_ling32_air", "install_nemochonk", "install_qwen4", "install_cascade3")
 #: the title main() prints on a PC when no family is named: "Strata - " + this + " on a normal PC ..." (the hook puts the train's name there)
 _PC_TITLE = ("Qwen3.8-Flash-Next", " on a normal PC")
 #: main()'s RAM lines on a PC, in the pieces main() holds.  main() judges every PC by the smallest size of its main engine's models (MODELS), before
