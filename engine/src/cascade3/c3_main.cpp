@@ -134,6 +134,7 @@
 #include "attn/c3_attn_ref.hpp"
 #include "moe/c3_moe_ref.hpp"
 #include "serve/c3_serve_proto.hpp"
+#include "gpu/c3_gpu_sampling.hpp"  // the shared host sampler (both engines sample with it)
 
 #if C3_MAIN_WITH_CUDA
 #include "mamba2/c3_mamba2_cuda.cuh"
@@ -743,7 +744,7 @@ private:
             // ---- prompt strictly extends it, carries the shared prefix over ----
             cur_slot_ = requests_ % n_slots_;
             ++requests_;
-            rng_ = splitmix_seed(req.seed);
+            rng_ = gpu::c3_gpu_splitmix_seed(req.seed);
             // The KV the whole request can touch: the prompt plus the cap, bounded by ctx.
             // The cache grows on demand (FP32, twice the plan's BF16 KV rate); growing
             // preserves the old planes, so a hit keeps the checkpointed prefix.
@@ -1108,77 +1109,12 @@ private:
 
     // ---- sampling ----
 
+    // One sample from the step's logits row: the shared host sampler (gpu/c3_gpu_sampling.hpp)
+    // is the CPU engine's sampler too, so both backends' temperature / top_k / top_p / seed
+    // mean the same thing.  The scratch and the seed stream are this engine's own.
     int sample(const c3serve::C3GenRequest& req) {
-        const int V = cfg_.vocab_size;
-        if (req.temperature <= 0.0f) return c3_argmax(logits_.data(), V);
-        // Temperature sampling, then the top-k / top-p cutoffs on the sorted list, then one
-        // draw off the request's seed.  Everything FP32; the seed makes a request replay.
-        const float inv_t = 1.0f / req.temperature;
-        float zmax = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < V; ++i) {
-            prob_[static_cast<size_t>(i)] = logits_[static_cast<size_t>(i)] * inv_t;
-            if (prob_[static_cast<size_t>(i)] > zmax) zmax = prob_[static_cast<size_t>(i)];
-        }
-        double sum = 0.0;
-        for (int i = 0; i < V; ++i) {
-            const double p = std::exp(static_cast<double>(prob_[static_cast<size_t>(i)] - zmax));
-            prob_[static_cast<size_t>(i)] = static_cast<float>(p);
-            sum += p;
-        }
-        for (int i = 0; i < V; ++i) prob_[static_cast<size_t>(i)] /= static_cast<float>(sum);
-        if (req.top_k > 0 || req.top_p < 1.0f) {
-            if (order_.size() != static_cast<size_t>(V)) {
-                order_.resize(static_cast<size_t>(V));
-                std::iota(order_.begin(), order_.end(), 0);
-            }
-            std::sort(order_.begin(), order_.end(), [this](int a, int b) {
-                return prob_[static_cast<size_t>(a)] > prob_[static_cast<size_t>(b)];
-            });
-            size_t n = static_cast<size_t>(V);
-            if (req.top_k > 0) n = std::min(n, static_cast<size_t>(std::max(req.top_k, 0)));
-            if (req.top_p < 1.0f) {
-                double cum = 0.0;
-                size_t i = 0;
-                for (; i < n; ++i) {
-                    cum += prob_[static_cast<size_t>(order_[i])];
-                    if (cum >= static_cast<double>(req.top_p)) {
-                        ++i;
-                        break;
-                    }
-                }
-                n = std::min(n, std::max(i, static_cast<size_t>(1)));
-            }
-            double kept = 0.0;
-            for (size_t i = 0; i < n; ++i) kept += prob_[static_cast<size_t>(order_[i])];
-            const double u = draw01() * kept;
-            double acc2 = 0.0;
-            for (size_t i = 0; i < n; ++i) {
-                acc2 += prob_[static_cast<size_t>(order_[i])];
-                if (u < acc2) return order_[i];
-            }
-            return order_[n - 1];
-        }
-        const double u = draw01();
-        double acc2 = 0.0;
-        for (int i = 0; i < V; ++i) {
-            acc2 += prob_[static_cast<size_t>(i)];
-            if (u < acc2) return i;
-        }
-        return c3_argmax(logits_.data(), V);  // float dust at the CDF's tail
-    }
-
-    double draw01() {
-        return static_cast<double>(splitmix64(rng_) >> 11) * (1.0 / 9007199254740992.0);
-    }
-
-    static uint64_t splitmix_seed(uint64_t seed) { return seed + 0x9E3779B97F4A7C15ull; }
-
-    static uint64_t splitmix64(uint64_t& s) {
-        s += 0x9E3779B97F4A7C15ull;
-        uint64_t z = s;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
+        const gpu::C3SampleParams p{req.temperature, req.top_p, req.top_k};
+        return gpu::c3_gpu_sample_token(logits_.data(), cfg_.vocab_size, p, rng_, prob_, order_);
     }
 
     // ---- state ----
