@@ -139,6 +139,22 @@ int c3_gpu_bridge_preload_expert_vram(C3GpuBridge engine, int gid, void* stream)
 // Zeroes one slot's Mamba-2 states on `stream` and rewinds its KV position.
 int c3_gpu_bridge_reset_slot(C3GpuBridge engine, int slot, void* stream);
 
+// The prompt-prefix checkpoint's state half (c3_gpu_engine.hpp's save_slot_states /
+// restore_slot_states): copies one slot's whole Mamba-2 state - n_mamba x kConvStatePerSlot
+// and n_mamba x kSsmStatePerSlot floats, the plan's MAMBA2_STATE_BYTES_PER_SLOT - between the
+// engine's pool and the caller's device buffers of exactly those sizes.  save: slot -> buffers;
+// restore: buffers -> slot (the next decode_step on the same stream sees the restored states,
+// and the caller rewinds the KV position with set_kv_pos).  The copies run on `stream` and the
+// stream is synchronized before the call returns.
+int c3_gpu_bridge_save_slot_states(C3GpuBridge engine, int slot, void* dst_conv, void* dst_ssm,
+                                   void* stream);
+int c3_gpu_bridge_restore_slot_states(C3GpuBridge engine, int slot, const void* src_conv,
+                                      const void* src_ssm, void* stream);
+
+// Sets a slot's KV position (the prefix-cache restore rewinds it to the checkpoint boundary;
+// the caller only ever sets a position the slot has actually reached).
+void c3_gpu_bridge_set_kv_pos(C3GpuBridge engine, int slot, int pos);
+
 // The one entry point a serving loop calls: one token through the whole trunk for one
 // slot, on `stream`, writing the greedy argmax token id to *out_token.  The slot's Mamba-2
 // states and KV planes advance; reset_slot rewinds a request's slot before its first call.

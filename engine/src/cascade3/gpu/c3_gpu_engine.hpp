@@ -445,6 +445,19 @@ public:
     // position.  The KV planes are not zeroed: attention reads only the written prefix.
     cudaError_t reset_slot(int slot, cudaStream_t stream);
 
+    // The prompt-prefix checkpoint's state half (the caller keeps the tokens and the
+    // position bookkeeping; the buffers are the caller's device allocations of exactly
+    // n_mamba x kConvStatePerSlot and n_mamba x kSsmStatePerSlot floats - the plan's
+    // MAMBA2_STATE_BYTES_PER_SLOT).  save copies the slot's pools into the buffers and
+    // synchronizes `stream`; restore copies them back (the serving loop's next decode_step
+    // on the same stream then sees the restored states) and the caller rewinds the slot's
+    // KV position to the checkpoint boundary with set_kv_pos.  Never rewinds anything by
+    // itself: restore overwrites the whole per-slot state, wholesale.
+    cudaError_t save_slot_states(int slot, float* dst_conv, float* dst_ssm, cudaStream_t stream);
+    cudaError_t restore_slot_states(int slot, const float* src_conv, const float* src_ssm,
+                                    cudaStream_t stream);
+    void set_kv_pos(int slot, int pos);
+
     // The one entry point a serving loop calls.  See the class comment.
     // When need_logits is false (prompt prefill tokens 0..N-2), skips final_norm, lm_head, argmax,
     // and the D2H sync, advancing Mamba-2 state and KV planes only.
