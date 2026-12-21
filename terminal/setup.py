@@ -15847,7 +15847,7 @@ def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     out_cfg = Path(data) / f"strata-{cascade3_family.TAG}{cascade3_family.DEFAULT_BUILD.lower()}.json"
     write_config(out_cfg, cfg)
     ok(f"saved Cascade-3 run config to {out_cfg}")
-    return cfg
+    return 0
 
 
 #: Mistral 5 NemoChonk-Nano-95B-A7B (95B-A6.7B, `.strata` v1.2 / v3.1, Tekken v15): two builds (Ultra, Compact), the Vision shard and the DMTP5 drafter shard, the engine program strata-nemochonk (component,
