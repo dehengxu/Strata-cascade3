@@ -266,6 +266,18 @@ At **full 131,072 context** (KV 0.75 GiB, Mamba-2 states 0.05 GiB, expert pool 9
 resident, 15.39 GiB pinned host RAM), decode is **422x faster than CPU**, ahead of NemoChonk Ultra (22 tok/s)
 and matching/beating NemoChonk Compact (26-32 tok/s) on the same card.
 
+## Serving it: prefill progress and a mid-prompt stop
+
+While the prompt is being read, the engine prints the family's `PP <read> <total> <ms> <tok_s>` line on stdout
+every 64 prompt tokens and once when the prompt ends (the server reads it as the live prompt counter in the
+Monitor tab, and as a heartbeat), with a `[c3] pp: <read>/<total> (<ms> ms, <tok_s> tok/s)` twin on stderr.
+A `STOP` that arrives while a prompt is being read ends the read at the next chunk of 64 tokens and the request
+answers `DONE 0 <total> <ms> 0.00 stopped` - a cancel does not wait out a long prompt any more. The engine reads
+its commands from a reader thread while a request runs (the family's `nc_main.cpp` shape), which is what lets a
+STOP arrive mid-request at all; `QUIT`/`EXIT` cancel the running request first, then end the session.
+`--serve` is put on the command line by the launcher (server.py's spawn), so the kind's `engine_args` returns
+the config's arguments without it - a config that stores the flag does not get it doubled.
+
 ## Status
 
 | Step | State |
