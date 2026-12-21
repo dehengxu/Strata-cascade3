@@ -25,6 +25,17 @@ def test_is_cascade3():
     assert not c3k.is_cascade3(None)
 
 
+def test_engine_args_strips_serve():
+    # --serve is put first by the caller (server.py's StrataEngine spawn): the kind returns the
+    # config's args without it, whether the config stores it (setup writes it via
+    # cascade3_fit.engine_args) or not.
+    assert c3k.engine_args({"args": ["--serve", "--pack", "/m/x.c3q", "--ctx", "4096"]}) == [
+        "--pack", "/m/x.c3q", "--ctx", "4096",
+    ]
+    assert c3k.engine_args({"args": ["--pack", "/m/x.c3q"]}) == ["--pack", "/m/x.c3q"]
+    assert c3k.engine_args({}) == []
+
+
 def test_default_serve_flags():
     flags = c3k.default_serve_flags()
     assert flags["stop_token_ids"] == [2, 11]

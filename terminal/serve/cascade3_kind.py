@@ -66,12 +66,14 @@ def default_serve_flags(cfg: dict | None = None) -> dict:
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """Return the engine CLI arguments for a Cascade-3 run config."""
+    """Return the engine CLI arguments for a Cascade-3 run config.
+
+    ``--serve`` is put first by the caller (server.py's StrataEngine spawn), so it is stripped
+    here the way nemochonk_kind does - a config that stores it (setup writes --serve via
+    cascade3_fit.engine_args) must not spawn a doubled flag.
+    """
     del exe, announce
-    raw = list(cfg.get("args") or [])
-    if "--serve" not in raw:
-        raw.insert(0, "--serve")
-    return [str(a) for a in raw]
+    return [str(a) for a in cfg.get("args") or [] if str(a) != "--serve"]
 
 
 def sampling_keys(sampling: dict | None = None) -> str:
