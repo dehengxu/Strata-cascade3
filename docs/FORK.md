@@ -6,7 +6,10 @@ update feed, the one-line installers and the Terminal (Control) packages, tagged
 A second train, tagged `-wolf.N`, is built and signed by a workflow when its tag is pushed, and its Terminal offers only
 models of Western origin: [WOLF.md](WOLF.md).
 
-- Base: upstream **v0.2.35**, merged on 2026-12-19 (5 files in conflict: `AGENTS.md`, `app/host/server/index.mjs`, where
+- Base: upstream **v0.2.36.1** (published as release **v0.2.36**, which also carries `strata-nemochonk` 0.1.88), merged on
+  2026-12-20 (1 file in conflict: `AGENTS.md`). It brings 0.2.36 (unified CUDA+HIP multiarch, full-MTP depth 1-6, fused
+  GDP, Intel SYCL Wave 2, Metal fast, 1M elastic KV, and the 0.1.88 NemoChonk pp-pool hotfix), Control 0.1.88. Upstream
+  **v0.2.35** was merged on 2026-12-19 (5 files in conflict: `AGENTS.md`, `app/host/server/index.mjs`, where
   the fork's tool approval sits beside upstream's NemoChonk effort mapping; `terminal/serve/server.py`, where the fork's remote
   engine sits beside upstream's `service_tier` and `prompt_cache_key` check; `terminal/tools/strata_mcp.py`, where the fork's
   `--engram` sits beside `--dmtp5` and `--tokenizer`; and its test's Mac model list). It brings 0.2.34 (Qwen4 on the main
@@ -115,7 +118,7 @@ After a merge:
    `terminal/data` (a family is not offered, and a data file stops the Wolf bake, until somebody does). Then push a
    `wolf-release/...` branch for a rehearsal before the next Wolf tag.
 
-Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30`, `v0.2.33`, `v0.2.34`, `v0.2.35` so far) to the fork, not every upstream tag.
+Push the upstream tags the fork merged (`v0.2.2`, `v0.2.3.1`, `v0.2.13.1`, `v0.2.14`, `v0.2.14.1`, `v0.2.15`, `v0.2.16`, `v0.2.17`, `v0.2.18`, `v0.2.19`, `v0.2.20`, `v0.2.21`, `v0.2.22`, `v0.2.23`, `v0.2.24`, `v0.2.25`, `v0.2.26`, `v0.2.27`, `v0.2.28`, `v0.2.29`, `v0.2.30`, `v0.2.33`, `v0.2.34`, `v0.2.35`, `v0.2.36`, `v0.2.36.1` so far) to the fork, not every upstream tag.
 
 ### Names the two sides share
 
