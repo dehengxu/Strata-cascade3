@@ -293,6 +293,15 @@ class C3ServeSession {
         return true;
     }
 
+    // Print the startup banner (INFO + READY).  Called by run() and by threaded hosts driving handle_line().
+    void print_banner() {
+        std::string info = std::string("INFO engine=") + opts_.engine_name + " arch=" + opts_.arch +
+                           " backend=" + opts_.backend + " max_ctx=" + std::to_string(opts_.max_ctx);
+        for (const std::string& kv : opts_.extra_info) info += " " + kv;
+        say(info);
+        say("READY " + std::to_string(opts_.max_ctx) + " stop");
+    }
+
     // The client's side of the pipe is gone.  A clean end, like QUIT.
     void handle_eof() {}
 
@@ -410,14 +419,6 @@ class C3ServeSession {
     }
 
     void say_err(const std::string& msg) { say("ERR " + msg); }
-
-    void print_banner() {
-        std::string info = std::string("INFO engine=") + opts_.engine_name + " arch=" + opts_.arch +
-                           " backend=" + opts_.backend + " max_ctx=" + std::to_string(opts_.max_ctx);
-        for (const std::string& kv : opts_.extra_info) info += " " + kv;
-        say(info);
-        say("READY " + std::to_string(opts_.max_ctx) + " stop");
-    }
 
     bool is_eos(int id) const {
         for (int e : opts_.eos_token_ids)

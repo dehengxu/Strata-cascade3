@@ -1374,6 +1374,8 @@ std::string backend_diagnostics() {
 //
 // Both serve paths use it (the CPU references and the GPU engine), so it sits outside the GPU block below.
 int run_session_with_stop_reader(c3serve::C3ServeSession& session) {
+    session.print_banner();
+
     struct Queue {
         std::mutex mu;
         std::condition_variable cv;
@@ -3180,9 +3182,8 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
              "from the copied logits row (top-k/top-p/seed included)");
 
     c3serve::C3SessionOptions opts;
-    opts.engine_name = "strata-cascade3-0";
-    opts.arch = "nemotron_h_moe";
     opts.engine_name = "0.1.88";
+    opts.arch = "nemotron_h_moe";
     opts.backend = "cuda";  // what computes
     opts.max_ctx = engine.kv_capacity();
     opts.eos_token_ids = cfg.eos_token_ids;
@@ -3323,9 +3324,8 @@ int run_serve_cpu(const Args& a, const C3Config& cfg, const std::string& gpu_fie
     }
 
     c3serve::C3SessionOptions opts;
-    opts.engine_name = "strata-cascade3-0";
-    opts.arch = "nemotron_h_moe";
     opts.engine_name = "0.1.88";
+    opts.arch = "nemotron_h_moe";
     opts.backend = "cpu";  // what computes; the [c3] gpu: lines above say what the GPU does
     opts.max_ctx = static_cast<int>(a.ctx);
     opts.eos_token_ids = cfg.eos_token_ids;
