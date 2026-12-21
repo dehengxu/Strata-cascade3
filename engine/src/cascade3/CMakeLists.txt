@@ -61,7 +61,7 @@ add_executable(c3_gpu_sampling_test gpu/c3_gpu_sampling_test.cpp)
 target_include_directories(c3_gpu_sampling_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_gpu_sampling_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 
 # The six merged subdirs, in merge order.  No target name collides: each subdir's test target is unique
 # (c3_mamba2_ref_test, c3_attn_ref_test, c3_moe_ref_test, c3_weights_spec_test, c3_memory_plan_test,
@@ -106,7 +106,7 @@ add_executable(c3_parity_check c3_parity_check.cpp)
 target_include_directories(c3_parity_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_parity_check PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 
 # The engine binary: --plan-only and --serve over the merged tree (see the header of c3_main.cpp for
 # the CLI, the backends and the protocol).  An optional target like the engine build's other switches:
@@ -119,11 +119,29 @@ target_compile_options(c3_parity_check PRIVATE
 # probe-only backend).  CUDA::cudart_static keeps the binary runnable on machines with no CUDA runtime
 # installed, which the cpu fallback depends on; CUDA::cublas is the engine's BF16 GEMV path.
 if(STRATA_CASCADE3_MAIN)
+  # --- Windows/MSVC CUDA compile fix ---
+  # Two problems on Windows + MSBuild, both in how CMake hands a .cu to nvcc:
+  #
+  # 1) target_sources() of a .cu into a CXX executable makes CMake compile it with
+  #    `nvcc -x cu ... -o file.obj source.cu`, which nvcc rejects with
+  #    "A single input file is required for a non-link phase when an outputfile is specified".
+  #    Declaring the source's LANGUAGE as CUDA makes CMake use the CUDA source-file rule
+  #    instead.  The declaration must precede the target_sources() call below.
+  #
+  # 2) /W4 is an MSVC warning level, not an nvcc option.  CMake passes it straight to
+  #    nvcc, which then treats it as an input file and fails with the same misleading
+  #    "single input file" error.  It has to reach the host compiler as -Xcompiler=/W4
+  #    instead - hence the $<COMPILE_LANGUAGE:CXX> guard on every /W4 below, which keeps
+  #    the flag off the CUDA compile lines.
+  if(MSVC)
+    set_source_files_properties(c3_gpu_bridge.cu PROPERTIES LANGUAGE CUDA)
+  endif()
+
   add_executable(strata-cascade3 c3_main.cpp)
   target_include_directories(strata-cascade3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(strata-cascade3 PRIVATE
       $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-      $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+      $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
   get_property(_c3_main_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
   if("CUDA" IN_LIST _c3_main_languages)
     if(TARGET c3_gpu_engine)

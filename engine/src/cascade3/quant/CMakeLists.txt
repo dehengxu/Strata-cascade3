@@ -30,7 +30,7 @@ add_executable(c3_q4g32_test c3_q4g32_test.cpp)
 target_include_directories(c3_q4g32_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_q4g32_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 enable_testing()
 add_test(NAME c3_q4g32_test COMMAND c3_q4g32_test)
 
@@ -38,14 +38,14 @@ add_executable(c3_q4g32_expert_test c3_q4g32_expert_test.cpp)
 target_include_directories(c3_q4g32_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_q4g32_expert_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 add_test(NAME c3_q4g32_expert_test COMMAND c3_q4g32_expert_test)
 
 add_executable(c3_quantize c3_quantize.cpp)
 target_include_directories(c3_quantize PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_quantize PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 
 # --- optional CUDA side ---
 get_property(_c3_quant_languages GLOBAL PROPERTY ENABLED_LANGUAGES)

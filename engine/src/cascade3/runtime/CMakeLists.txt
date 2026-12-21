@@ -22,6 +22,6 @@ add_executable(c3_forward_test c3_forward_test.cpp)
 target_include_directories(c3_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_forward_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/W4>)
 enable_testing()
 add_test(NAME c3_forward_test COMMAND c3_forward_test)
