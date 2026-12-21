@@ -898,6 +898,19 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
         return chunk_stage_rc;
     }
     pinned_bytes_ += stage_chunk_ints * sizeof(int);
+    // The sampled path's pinned logits stage: one lm_head row (kC3GpuVocab floats), read
+    // back once per generated token when a request samples on the host.  Greedy never
+    // touches it.
+    const cudaError_t logits_rc = cudaHostAlloc((void**)&h_logits_,
+                                                sizeof(float) * (size_t)kC3GpuVocab,
+                                                cudaHostAllocDefault);
+    if (logits_rc != cudaSuccess) {
+        err = std::string("c3 gpu engine: pinning the logits stage failed: ") +
+              cudaGetErrorString(logits_rc);
+        destroy();
+        return logits_rc;
+    }
+    pinned_bytes_ += sizeof(float) * (size_t)kC3GpuVocab;
     if (total_experts_ > 0) {
         const size_t store_bytes = c3_gpu_pinned_expert_store_bytes(
             total_experts_, A::kDModel, E::kMoeIntermediate, cfg_.expert_dtype);
@@ -1018,6 +1031,10 @@ void C3GpuEngine::destroy() {
         cudaFreeHost(h_stage_chunk_);
         h_stage_chunk_ = nullptr;
     }
+    if (h_logits_ != nullptr) {
+        cudaFreeHost(h_logits_);
+        h_logits_ = nullptr;
+    }
     if (h_expert_store_ != nullptr) {
         cudaFreeHost(h_expert_store_);
         h_expert_store_ = nullptr;
@@ -1126,7 +1143,7 @@ void C3GpuEngine::set_kv_pos(int slot, int pos) {
 }
 
 cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaStream_t stream,
-                                    bool need_logits) {
+                                    bool need_logits, bool want_logits_host) {
     using D = C3Mamba2Dims;
     using A = C3AttnDims;
     using E = C3MoeDims;
@@ -1293,12 +1310,26 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
         return cudaSuccess;
     }
 
-    // The final norm_f, then the lm_head GEMV and the greedy argmax; the token comes back.
+    // The final norm_f, then the lm_head GEMV; the greedy argmax or the sampled path's
+    // logits readback brings the step to a close.
     C3_GPU_CUDA_CHECK(
         c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model, C3Mamba2Dims::kRmsEps, stream));
     C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
     C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
         blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream)));
+    if (want_logits_host) {
+        // The sampled path: the whole row comes back (512 KiB into the pinned stage), the
+        // argmax kernels are skipped - the caller reads host_logits() and samples on the
+        // host (temperature / top_k / top_p / seed, gpu/c3_gpu_sampling.hpp).  *out_token
+        // carries no pick here.
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_logits_, d_logits_,
+                                          sizeof(float) * (size_t)kC3GpuVocab,
+                                          cudaMemcpyDeviceToHost, stream));
+        C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+        *out_token = 0;
+        kv_pos_[(size_t)slot] = pos + 1;
+        return cudaSuccess;
+    }
     C3_GPU_CUDA_CHECK(c3_gpu_launch_argmax(d_logits_, kC3GpuVocab, d_argmax_partials_, argmax_blocks_,
                                            d_argmax_out_, stream));
     C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_stage_ + E::kTopK, d_argmax_out_, sizeof(int),

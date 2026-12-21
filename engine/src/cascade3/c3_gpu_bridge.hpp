@@ -185,5 +185,14 @@ int c3_gpu_bridge_prefill_chunk_max(C3GpuBridge engine);
 int c3_gpu_bridge_debug_read_hidden(C3GpuBridge engine, int slot, float* host, void* stream);
 int c3_gpu_bridge_debug_read_states(C3GpuBridge engine, int slot, float* conv_host,
                                     float* ssm_host, void* stream);
+// The sampled path's decode (a request with temperature > 0): one token through the whole
+// trunk for one slot, with the full logits row (kC3GpuVocab floats) staged into the
+// engine's pinned host buffer and the argmax skipped - the caller reads it through
+// c3_gpu_bridge_host_logits and samples on the host (gpu/c3_gpu_sampling.hpp).
+int c3_gpu_bridge_decode_step_sample(C3GpuBridge engine, int slot, int token, void* stream);
+
+// The pinned logits row c3_gpu_bridge_decode_step_sample staged: the lm_head row of the
+// token just decoded, kC3GpuVocab floats.  Null when the engine is not inited.
+const float* c3_gpu_bridge_host_logits(C3GpuBridge engine);
 
 }  // namespace strata::cascade3::gpu::bridge
