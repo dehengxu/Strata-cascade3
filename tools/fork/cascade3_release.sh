@@ -14,6 +14,8 @@ cd /w/src
 archs="${CASCADE3_CUDA_ARCHS:-75;80;86;89;120}"
 cmake -S engine/src/cascade3 -B /w/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+  -DCMAKE_INSTALL_RPATH='$ORIGIN' \
   -DSTRATA_CASCADE3_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES="$archs"
 cmake --build /w/build --target strata-cascade3 -j "$(nproc)"
