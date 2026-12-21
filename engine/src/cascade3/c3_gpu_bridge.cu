@@ -178,4 +178,15 @@ int c3_gpu_bridge_debug_read_states(C3GpuBridge engine, int slot, float* conv_ho
         slot, conv_host, ssm_host, static_cast<cudaStream_t>(stream)));
 }
 
+int c3_gpu_bridge_decode_step_sample(C3GpuBridge engine, int slot, int token, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    int unused = 0;  // the sampled path carries no pick out; the caller samples on the host
+    return static_cast<int>(impl(engine).decode_step(
+        slot, token, &unused, static_cast<cudaStream_t>(stream), true, true));
+}
+
+const float* c3_gpu_bridge_host_logits(C3GpuBridge engine) {
+    return engine == nullptr ? nullptr : impl(engine).host_logits();
+}
+
 }  // namespace strata::cascade3::gpu::bridge

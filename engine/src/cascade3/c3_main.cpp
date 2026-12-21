@@ -57,9 +57,11 @@
 //                        every decode_step is one token through the 52-block trunk on one
 //                        stream (cuBLAS GEMVs in BF16 with FP32 accumulate, the sibling
 //                        kernels, the expert pool as an LRU read cache over the pinned
-//                        store).  Greedy only: decode_step returns the argmax token and no
-//                        logits, so a GEN with temperature > 0 (or top-k/top-p) answers ERR
-//                        gpu_greedy_only; the CPU references stay the sampling path.  No card
+//                        store).  Sampling: greedy (temperature <= 0) keeps the on-card
+//                        argmax path; a GEN with temperature > 0 copies the lm_head logits
+//                        row to a pinned host buffer once per generated token and samples on
+//                        the host with the request's top-k/top-p and seed (the CPU engine's
+//                        sampler).  No card
 //                        or driver, or a failed engine start: exit 2 with the reason, or
 //                        serve on the CPU references when --cpu-fallback asked for that.
 //   --expert-cache-mb N  the routed-expert LRU budget in MB (default 4096; a top-6 selection
@@ -134,6 +136,7 @@
 #include "attn/c3_attn_ref.hpp"
 #include "moe/c3_moe_ref.hpp"
 #include "serve/c3_serve_proto.hpp"
+#include "gpu/c3_gpu_sampling.hpp"  // the shared host sampler (both engines sample with it)
 
 #if C3_MAIN_WITH_CUDA
 #include "mamba2/c3_mamba2_cuda.cuh"
@@ -261,8 +264,9 @@ void usage() {
         "  --backend cpu|cuda   the startup backend (default cuda when compiled with the GPU\n"
         "                       side, cpu otherwise).  cpu: the verified FP32 references with\n"
         "                       the streaming routed-expert LRU cache.  cuda (a CUDA build): the\n"
-        "                       GPU engine serves the trunk on the card in BF16/cuBLAS, greedy\n"
-        "                       only (temperature > 0 answers ERR gpu_greedy_only); no card or\n"
+        "                       GPU engine serves the trunk on the card in BF16/cuBLAS; greedy\n"
+        "                       stays the on-card argmax, and temperature > 0 samples on the\n"
+        "                       host from the copied logits row (top-k/top-p/seed included); no card or\n"
         "                       driver exits 2 unless --cpu-fallback waived it\n"
         "  --expert-cache-mb N  the routed-expert LRU budget in MB (default 4096); a cpu-backend\n"
         "                       knob, the cuda backend pins the whole expert set instead\n"
@@ -743,7 +747,7 @@ private:
             // ---- prompt strictly extends it, carries the shared prefix over ----
             cur_slot_ = requests_ % n_slots_;
             ++requests_;
-            rng_ = splitmix_seed(req.seed);
+            rng_ = gpu::c3_gpu_splitmix_seed(req.seed);
             // The KV the whole request can touch: the prompt plus the cap, bounded by ctx.
             // The cache grows on demand (FP32, twice the plan's BF16 KV rate); growing
             // preserves the old planes, so a hit keeps the checkpointed prefix.
@@ -1108,77 +1112,12 @@ private:
 
     // ---- sampling ----
 
+    // One sample from the step's logits row: the shared host sampler (gpu/c3_gpu_sampling.hpp)
+    // is the CPU engine's sampler too, so both backends' temperature / top_k / top_p / seed
+    // mean the same thing.  The scratch and the seed stream are this engine's own.
     int sample(const c3serve::C3GenRequest& req) {
-        const int V = cfg_.vocab_size;
-        if (req.temperature <= 0.0f) return c3_argmax(logits_.data(), V);
-        // Temperature sampling, then the top-k / top-p cutoffs on the sorted list, then one
-        // draw off the request's seed.  Everything FP32; the seed makes a request replay.
-        const float inv_t = 1.0f / req.temperature;
-        float zmax = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < V; ++i) {
-            prob_[static_cast<size_t>(i)] = logits_[static_cast<size_t>(i)] * inv_t;
-            if (prob_[static_cast<size_t>(i)] > zmax) zmax = prob_[static_cast<size_t>(i)];
-        }
-        double sum = 0.0;
-        for (int i = 0; i < V; ++i) {
-            const double p = std::exp(static_cast<double>(prob_[static_cast<size_t>(i)] - zmax));
-            prob_[static_cast<size_t>(i)] = static_cast<float>(p);
-            sum += p;
-        }
-        for (int i = 0; i < V; ++i) prob_[static_cast<size_t>(i)] /= static_cast<float>(sum);
-        if (req.top_k > 0 || req.top_p < 1.0f) {
-            if (order_.size() != static_cast<size_t>(V)) {
-                order_.resize(static_cast<size_t>(V));
-                std::iota(order_.begin(), order_.end(), 0);
-            }
-            std::sort(order_.begin(), order_.end(), [this](int a, int b) {
-                return prob_[static_cast<size_t>(a)] > prob_[static_cast<size_t>(b)];
-            });
-            size_t n = static_cast<size_t>(V);
-            if (req.top_k > 0) n = std::min(n, static_cast<size_t>(std::max(req.top_k, 0)));
-            if (req.top_p < 1.0f) {
-                double cum = 0.0;
-                size_t i = 0;
-                for (; i < n; ++i) {
-                    cum += prob_[static_cast<size_t>(order_[i])];
-                    if (cum >= static_cast<double>(req.top_p)) {
-                        ++i;
-                        break;
-                    }
-                }
-                n = std::min(n, std::max(i, static_cast<size_t>(1)));
-            }
-            double kept = 0.0;
-            for (size_t i = 0; i < n; ++i) kept += prob_[static_cast<size_t>(order_[i])];
-            const double u = draw01() * kept;
-            double acc2 = 0.0;
-            for (size_t i = 0; i < n; ++i) {
-                acc2 += prob_[static_cast<size_t>(order_[i])];
-                if (u < acc2) return order_[i];
-            }
-            return order_[n - 1];
-        }
-        const double u = draw01();
-        double acc2 = 0.0;
-        for (int i = 0; i < V; ++i) {
-            acc2 += prob_[static_cast<size_t>(i)];
-            if (u < acc2) return i;
-        }
-        return c3_argmax(logits_.data(), V);  // float dust at the CDF's tail
-    }
-
-    double draw01() {
-        return static_cast<double>(splitmix64(rng_) >> 11) * (1.0 / 9007199254740992.0);
-    }
-
-    static uint64_t splitmix_seed(uint64_t seed) { return seed + 0x9E3779B97F4A7C15ull; }
-
-    static uint64_t splitmix64(uint64_t& s) {
-        s += 0x9E3779B97F4A7C15ull;
-        uint64_t z = s;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
+        const gpu::C3SampleParams p{req.temperature, req.top_p, req.top_k};
+        return gpu::c3_gpu_sample_token(logits_.data(), cfg_.vocab_size, p, rng_, prob_, order_);
     }
 
     // ---- state ----
@@ -1498,8 +1437,9 @@ int run_session_with_stop_reader(c3serve::C3ServeSession& session) {
 // The CUDA-side execution engine (gpu/c3_gpu_engine.{hpp,cu}, linked as libc3_gpu_engine.a)
 // runs the whole 52-block trunk on the card: one decode_step is one token through the
 // pre-norm -> mixer -> residual-add chain - cuBLAS GEMVs in BF16 with FP32 accumulate, the
-// sibling Mamba-2 / attention / MoE kernels, the final norm, the lm_head GEMV and a greedy
-// argmax - all on the one stream this side hands it.  The bridge (c3_gpu_bridge.{hpp,cu}) is
+// sibling Mamba-2 / attention / MoE kernels, the final norm and the lm_head GEMV, closed by
+// the greedy argmax or (a sampled request) the full logits row staged back to pinned host
+// memory - all on the one stream this side hands it.  The bridge (c3_gpu_bridge.{hpp,cu}) is
 // the C++-linkable facade: this file is compiled by the C++ compiler and the engine class
 // only exists under nvcc.
 //
@@ -1530,9 +1470,10 @@ int run_session_with_stop_reader(c3serve::C3ServeSession& session) {
 // expert's bytes - and --vram-experts-mb caps that count when given.  0 lands as a startup
 // error through the warmup (every routed-expert step would fail) with the reason in the line.
 //
-// Sampling is greedy only: decode_step returns the argmax token and no logits, so a GEN with
-// temperature > 0 (or top-k/top-p) answers ERR gpu_greedy_only - the CPU references remain
-// the sampling path.  Everything else about a request (the prefill, the slot round-robin and
+// Sampling: greedy (temperature <= 0) keeps the on-card argmax path; a GEN with temperature > 0
+// copies the lm_head logits row to a pinned host buffer once per generated token and samples on
+// the host with the request's top-k/top-p and seed - the same sampler the CPU engine uses
+// (gpu/c3_gpu_sampling.hpp).  Everything else about a request (the prefill, the slot round-robin and
 // reset, the length cap, EOS, STOP) is the same shape the CPU engine serves; the session's
 // own length cap keeps every write inside the KV planes it sized.
 
@@ -2119,23 +2060,17 @@ public:
         loaded_ = true;
         return true;
     }
-    // prefills the whole prompt: the chunked prefill carries tokens 0..N-1 (the last
-    // chunk runs with need_logits, its last token's argmax is the first generated token),
-    // and every later call feeds the last generated token through decode_step.  Greedy
-    // only - the card computes the argmax; there are no logits to sample.  A one-token
-    // prompt skips the chunked path entirely (one decode_step, as before).
+    // prefills the whole prompt (chunked expert-grouped prefill on the uncached suffix;
+    // prefix cache reuses exact Mamba-2/KV checkpoints across turns) and every later call
+    // feeds the last generated token.  Greedy (temperature <= 0) keeps the on-card argmax
+    // path; temperature > 0 samples on the host from the pinned logits row.
     bool step(const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
               std::string& err) {
         if (!loaded_) {
             err = "model_not_loaded";
             return false;
         }
-        if (req.temperature > 0.0f || req.top_k > 0 || req.top_p < 1.0f) {
-            err = "gpu_greedy_only: the cuda backend's decode_step returns the argmax token and "
-                  "no logits, so temperature/top-k/top-p have no card-side sampler; pass "
-                  "temperature=0 or serve on --backend cpu";
-            return false;
-        }
+        const bool sampled = req.temperature > 0.0f;
         if (generated.empty()) {
             if (req.prompt.empty()) {  // the parser rejects an empty prompt; belt and braces
                 err = "empty_prompt";
@@ -2144,6 +2079,7 @@ public:
             cur_slot_ = requests_ % n_slots_;
             ++requests_;
             reset_perf_stats();  // the request's DONE perf line reports this request alone
+            rng_ = gpu::c3_gpu_splitmix_seed(req.seed);  // the draw stream this request replays
             C3PrefixCheckpoint& ck = slot_ckpts_[static_cast<size_t>(cur_slot_)];
             size_t reuse = 0;
             size_t start = 0;
@@ -2185,20 +2121,21 @@ public:
                                   ms > 0.0 ? static_cast<double>(computed) * 1000.0 / ms : 0.0);
             };
             size_t pp_done = start;
-            const size_t rem = n_prompt - start;
+            const size_t batch_end = sampled ? (n_prompt - 1) : n_prompt;
+            const size_t rem = batch_end > start ? (batch_end - start) : 0;
             if (rem > 1 && prefill_chunk_cap_ > 1) {
                 const int chunk = kC3ServePrefillChunk < prefill_chunk_cap_
                                       ? kC3ServePrefillChunk
                                       : prefill_chunk_cap_;
                 size_t i = start;
-                while (i < n_prompt) {
+                while (i < batch_end) {
                     if (prefill_stop_ && prefill_stop_()) {
                         cudaStreamSynchronize(stream_);
                         err = c3serve::kC3StoppedErr;
                         return false;
                     }
-                    const size_t take = std::min<size_t>(static_cast<size_t>(chunk), n_prompt - i);
-                    const bool need_logits = (i + take == n_prompt);
+                    const size_t take = std::min<size_t>(static_cast<size_t>(chunk), batch_end - i);
+                    const bool need_logits = (!sampled && (i + take == n_prompt));
                     if (!prefill_chunk_(cur_slot_, req.prompt.data() + i, static_cast<int>(take),
                                         tok, err, need_logits))
                         return false;
@@ -2207,13 +2144,13 @@ public:
                     pp_done = i;
                 }
             } else {
-                for (size_t i = start; i < n_prompt; ++i) {
+                for (size_t i = start; i < batch_end; ++i) {
                     if (prefill_stop_ && prefill_stop_()) {
                         cudaStreamSynchronize(stream_);
                         err = c3serve::kC3StoppedErr;
                         return false;
                     }
-                    const bool need_logits = (i + 1 == n_prompt);
+                    const bool need_logits = (!sampled && (i + 1 == n_prompt));
                     if (!decode_tok_(cur_slot_, req.prompt[i], tok, err, need_logits)) return false;
                     if ((i + 1) % c3serve::kC3PrefillChunk == 0) {
                         pp_fire(i + 1);
@@ -2221,14 +2158,46 @@ public:
                     }
                 }
             }
+            if (sampled) {
+                if (!sample_next_(cur_slot_, req.prompt.back(), req, tok, err)) return false;
+            }
             if (pp_done != n_prompt) pp_fire(n_prompt);
             if (!save_slot_checkpoint_(req.prompt, err)) return false;
             next_id = tok;
             return true;
         }
+        if (sampled) return sample_next_(cur_slot_, generated.back(), req, next_id, err);
         int tok = 0;
         if (!decode_tok_(cur_slot_, generated.back(), tok, err)) return false;
         next_id = tok;
+        return true;
+    }
+
+    // One decode on the sampled path: the token goes through the whole trunk, the full
+    // logits row comes back into the engine's pinned stage (the argmax is skipped), and
+    // the host samples from it with the request's temperature / top_k / top_p off rng_.
+    bool sample_next_(int slot, int token, const c3serve::C3GenRequest& req, int& out,
+                      std::string& err) {
+        if (token < 0 || static_cast<long long>(token) >= static_cast<long long>(cfg_.vocab_size)) {
+            err = "token_out_of_range";
+            return false;
+        }
+        if (gpu::bridge::c3_gpu_bridge_kv_pos(eng_, slot) >= kv_cap_) {
+            err = "gpu decode_step: the slot's KV planes are full";
+            return false;
+        }
+        const int rc = gpu::bridge::c3_gpu_bridge_decode_step_sample(eng_, slot, token, stream_);
+        if (rc != 0) {
+            err = std::string("gpu decode_step: ") + cudaGetErrorString(static_cast<cudaError_t>(rc));
+            if (pool_slots() == 0)
+                err += " (the VRAM expert pool is empty: --vram-experts-mb 0 leaves no slot for a "
+                       "routed expert)";
+            return false;
+        }
+        if (prob_.size() < static_cast<size_t>(cfg_.vocab_size)) prob_.resize(cfg_.vocab_size);
+        const gpu::C3SampleParams p{req.temperature, req.top_p, req.top_k};
+        out = gpu::c3_gpu_sample_token(gpu::bridge::c3_gpu_bridge_host_logits(eng_),
+                                       cfg_.vocab_size, p, rng_, prob_, order_);
         return true;
     }
 
@@ -3073,6 +3042,13 @@ private:
     gpu::C3GpuExpertDtype expert_dtype_ = gpu::C3GpuExpertDtype::BF16;  // BF16 or the pack's Q4G32
     bool pack_mode_ = false;
 
+    // The host sampler's state (the sampled path only): the request's splitmix64 stream
+    // (seeded from the GEN line's seed at the prefill, so a seed replays the request) and
+    // its scratch, reused across steps.  Greedy never touches any of it.
+    uint64_t rng_ = 0;
+    std::vector<float> prob_;
+    std::vector<int> order_;
+
     uint64_t expert_bytes_ = 0;
     uint64_t kv_bytes_ = 0;
     uint64_t state_bytes_ = 0;
@@ -3200,8 +3176,8 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
         log_line("no --model-dir: the GPU engine is not started (init needs the weights; the pinned "
                  "expert store alone is the whole routed set); GEN answers ERR model_not_loaded");
     }
-    log_line("gpu: decode_step samples greedy (argmax); a GEN with temperature > 0 answers ERR "
-             "gpu_greedy_only");
+    log_line("gpu: greedy decode = the on-card argmax; temperature > 0 samples on the host "
+             "from the copied logits row (top-k/top-p/seed included)");
 
     c3serve::C3SessionOptions opts;
     opts.engine_name = "strata-cascade3-0";

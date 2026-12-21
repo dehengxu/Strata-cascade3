@@ -486,6 +486,18 @@ struct C3GpuBlas {
 // prefill_chunk_max() prefill tokens, the state pools, the KV cache, the expert pool, the
 // pinned expert store), so a step or a chunk allocates nothing.  The weights attach
 // separately (attach_weights) and are the caller's to keep alive.
+// reads the token's embedding row, runs every block (pre-norm RMSNorm -> mixer ->
+// residual add), then the final norm_f and the lm_head GEMV, and either a greedy argmax
+// (writes the argmax token id) or, on want_logits_host, the full logits row copied to the
+// pinned host stage for the caller to sample (temperature / top_k / top_p / seed, on the
+// host; see gpu/c3_gpu_sampling.hpp).  The slot's Mamba-2 states and KV planes advance;
+// kv_pos(slot) grows by one per step.  reset_slot(slot, stream) zeroes a slot's states and
+// rewinds its position (a fresh engine has every slot reset already).
+//
+// The engine allocates everything in init (device scratch, the state pools, the KV
+// cache, the expert pool, the pinned expert store and the pinned logits stage), so a
+// step allocates nothing.  The weights attach separately (attach_weights) and are the
+// caller's to keep alive.
 class C3GpuEngine {
 public:
     C3GpuEngine() = default;
@@ -524,6 +536,11 @@ public:
     uint8_t* pinned_expert_bytes(int gid);
     const uint8_t* pinned_expert_bytes(int gid) const;
 
+    // The pinned logits stage: the lm_head row of the token decode_step just ran, valid
+    // after a call with want_logits_host (the sampled path reads and samples it on the
+    // host).  kC3GpuVocab floats; null when not inited.
+    const float* host_logits() const { return h_logits_; }
+
     // Optional warm-up: makes one expert resident (async H2D on `stream`, then the
     // stream is synchronized so the caller knows the bytes are in place).  A miss that
     // finds no slot returns cudaErrorInvalidValue.
@@ -549,8 +566,12 @@ public:
     // The one entry point a serving loop calls.  See the class comment.
     // When need_logits is false (prompt prefill tokens 0..N-2), skips final_norm, lm_head, argmax,
     // and the D2H sync, advancing Mamba-2 state and KV planes only.
+    // When want_logits_host is true (a request samples: temperature > 0), need_logits is implied:
+    // after the lm_head GEMV the full logits row (kC3GpuVocab floats) is copied to the pinned
+    // host buffer host_logits() and the argmax is skipped - *out_token is 0 and the caller
+    // samples on the host.  Greedy (want_logits_host false) keeps the on-card argmax path.
     cudaError_t decode_step(int slot, int token, int* out_token, cudaStream_t stream,
-                            bool need_logits = true);
+                            bool need_logits = true, bool want_logits_host = false);
 
     // The chunked prefill: n_tokens tokens (1..prefill_chunk_max()) through the whole
     // trunk for one slot, in order, on the caller's stream - what n_tokens sequential
@@ -662,7 +683,8 @@ private:
     __nv_bfloat16* d_kv_ = nullptr;   // c3_attn_kv_plane_base's layout, BF16
 
     // The expert cache: the VRAM pool and the pinned backing store, plus the pinned
-    // readback stage (top_k ids, then the argmax token).
+    // readback stage (top_k ids, then the argmax token) and the sampled path's pinned
+    // logits row.
     uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
     uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_]
     int* h_stage_ = nullptr;             // pinned [top_k + 1]
@@ -698,6 +720,7 @@ private:
     int* d_moe_perm_inv_chunk_ = nullptr;                // [max_chunk_ * top_k]
     float* d_moe_shared_chunk_ = nullptr;                // [max_chunk_ * d_model]
     int* h_stage_chunk_ = nullptr;  // pinned [max_chunk_ * (1 + 3 * top_k)]: tokens, ids, perm, perm_inv
+    float* h_logits_ = nullptr;          // pinned [kC3GpuVocab], the sampled path's readback
 };
 
 #endif  // __CUDACC__
