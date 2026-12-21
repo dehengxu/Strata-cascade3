@@ -6,9 +6,12 @@
 // through the same session the engine will use (the step callback stands in for the engine).
 #include "c3_serve_proto.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strata::cascade3::serve;
@@ -395,6 +398,100 @@ static void t_gen_done_hook() {
     check(!test_opts().on_gen_done, "the default options carry no hook");
 }
 
+static void t_prompt_stop_and_progress() {
+    std::printf("c3_serve_proto_test: the prompt-stop (mid-prefill STOP) and the progress lines\n");
+
+    // The progress lines' exact formats (what the engine's printer sends to stdout and stderr).
+    check(c3_pp_line(64, 4096, 1230.4, 51.996) == "PP 64 4096 1230 52.0", "the PP line's exact format");
+    check(c3_pp_log_line(64, 4096, 1230.4, 51.996) == "[c3] pp: 64/4096 (1230 ms, 52.0 tok/s)",
+          "the [c3] pp line's exact format");
+
+    // A prefill aborted by the stop hook: the engine answers the reserved error, the session says the
+    // finish-stopped DONE (a prompt still being read says DONE 0 ... stopped), not an ERR, and the
+    // session stays alive for the next request.
+    struct Fired {
+        int count = 0;
+        int first_made = -1;
+        int made = -1;
+    } fired;
+    C3SessionOptions opts = test_opts();
+    opts.on_gen_done = [&fired](int made, size_t, double) {
+        if (fired.count == 0) fired.first_made = made;
+        fired.made = made;
+        ++fired.count;
+    };
+    std::string long_ids;                              // 120 ids: a read long enough to be worth stopping
+    for (int i = 0; i < 120; ++i) long_ids += (i ? ",5" : "5");
+    int rc = -1;
+    const auto out = feed(
+        "GEN 4 " + long_ids + "\nGEN 2 1,2\nQUIT\n", opts,
+        [](const C3GenRequest& req, const std::vector<int>& generated, int& next, std::string& err) {
+            if (generated.empty()) {          // the prefill call: the long one's stop hook fired mid-prompt
+                if (req.prompt.size() > 4) {
+                    err = kC3StoppedErr;
+                    return false;
+                }
+            }
+            next = 42;
+            return true;
+        },
+        &rc);
+    check(rc == 0, "the session ends cleanly after the aborted prefill");
+    check(find_line(out, "ERR ") == nullptr, "no ERR: the aborted prefill is the stop answer, not a failure");
+    check_done(out, "0", "120", "stopped", "the aborted prefill says DONE 0 <prompt_tokens> ... stopped");
+    check(count_lines(out, "T ") == 2, "no token came out of the aborted prefill; the next GEN made its two");
+    check(fired.count == 2 && fired.first_made == 0 && fired.made == 2,
+          "the aborted prefill fired the hook (made 0), then the next GEN's fire");
+    // The next request in the same feed ran to its DONE (finish length): the session is alive.
+    {
+        size_t dones = 0;
+        std::string last;
+        for (const std::string& l : out)
+            if (l.rfind("DONE ", 0) == 0) {
+                last = l;
+                ++dones;
+            }
+        check(dones == 2 && last.find(" length") != std::string::npos,
+              "the session stays alive: the request after the aborted one ran to its DONE");
+    }
+
+    // The shipped engine's shape, end to end: a long prompt read in chunks that poll the session's stop
+    // flag (what the engine's prefill loop does between its 64-token chunks), with a reader thread's STOP
+    // landing on it mid-read.  The request ends DONE-stopped promptly, and the next GEN still runs.
+    C3SessionOptions o2 = test_opts();
+    std::istringstream in2("GEN 4 1,2,3,4,5,6,7,8\nQUIT\n");
+    std::ostringstream out2;
+    C3ServeSession* sess = nullptr;
+    C3StepFn chunked_step = [&sess](const C3GenRequest& req, const std::vector<int>& generated, int& next,
+                                    std::string& err) {
+        if (generated.empty()) {          // the prefill: chunk after chunk, polling the stop flag
+            for (size_t i = 0; i < req.prompt.size(); ++i) {
+                if (sess != nullptr && sess->stop_requested()) {
+                    err = kC3StoppedErr;
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            next = 7;
+            return true;
+        }
+        next = 42;
+        return true;
+    };
+    C3ServeSession s2(in2, out2, o2, chunked_step);
+    sess = &s2;
+    std::thread stopper([&sess]() {       // the reader thread's STOP: while the prompt is being read
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        if (sess != nullptr) sess->request_stop();
+    });
+    const int rc2 = s2.run();
+    stopper.join();
+    const auto lines2 = split_lines(out2.str());
+    check(rc2 == 0, "the session ends cleanly after the mid-prefill stop");
+    check(find_line(lines2, "ERR ") == nullptr, "the mid-prefill stop says no ERR");
+    check_done(lines2, "0", "8", "stopped", "the long prompt's read ends DONE-stopped promptly");
+}
+
 int main() {
     std::printf("c3_serve_proto_test\n");
     t_banner();
@@ -408,6 +505,7 @@ int main() {
     t_prefill_only();
     t_unknown_key();
     t_gen_done_hook();
+    t_prompt_stop_and_progress();
     t_exit_and_eof();
     std::printf("c3_serve_proto_test: %s (%d failure(s))\n", g_failures ? "FAIL" : "all checks passed", g_failures);
     return g_failures ? 1 : 0;
