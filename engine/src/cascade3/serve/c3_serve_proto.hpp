@@ -7,7 +7,10 @@
 //
 //   stdout   INFO engine=strata-cascade3-0 arch=nemotron_h_moe backend=<backend> max_ctx=<max_ctx>[ <extra> ...]
 //            READY <max_ctx> stop
-//            per request:  (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish>      ERR <message>
+//            per request:  (PP <done> <total> <ms> <tok_s>)...   prefill progress, one per chunk of 64 prompt
+//                          tokens and once when the prompt ends (the family's prompt-progress line; serve's
+//                          parser reads it as the live prompt counter and a heartbeat)
+//                         (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish>      ERR <message>
 //            finish = stop | length | stopped (a STOP; serve reads `cancel` as the same thing)
 //   stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...
 //            STOP      QUIT | EXIT
@@ -26,11 +29,13 @@
 //   - The EOS token itself is printed (T <id>) and counted in `made`, then the request ends with finish `stop`.
 //     Cascade-3 ends on the two ids 2 and 11 (c3_config.hpp's eos_token_ids; configurable below).
 //   - finish `length` ends a request that made max_new tokens, or whose context is full (prompt + made >= max_ctx).
-//   - A STOP cancels only the request that is running when it arrives (finish `stopped`, and a prompt still being
-//     read says DONE 0 ... stopped); a STOP that arrives between requests is dropped by the next one.  QUIT and
+//   - A STOP cancels only the request that is running when it arrives (finish `stopped`): a prompt still being
+//     read ends at the next chunk of kC3PrefillChunk tokens - the engine's prefill loop polls the stop hook -
+//     and says DONE 0 ... stopped; a STOP that arrives between requests is dropped by the next one.  QUIT and
 //     EXIT end the session with exit 0, and so does EOF; a bad line only errors, the session never dies of it.
 //   - A step that fails prints ERR <message> with no DONE (the family's engines do the same) and the session
-//     stays alive for the next request.
+//     stays alive for the next request - except the prefill step's reserved kC3StoppedErr, the engine's own
+//     "the stop hook fired mid-prompt" answer, which gets the DONE-stopped above, not an ERR.
 //
 // The engine's own work is one injected callback (C3StepFn): the first call of a request is the prefill - read
 // the prompt, sample the first token - and every later call feeds the last generated token and samples the next
@@ -84,6 +89,30 @@ inline const char* c3_finish_name(C3Finish finish) {
     case C3Finish::Length: break;
     }
     return "length";
+}
+
+// The prefill's progress cadence: the engine's prefill loop reports the prompt read every this many tokens, and
+// once more when the prompt ends.  64, the family's chunk size (serve's PP pacing assumes a chunk of about this).
+inline constexpr size_t kC3PrefillChunk = 64;
+
+// The prefill step's reserved error: "the prefill was aborted by the stop hook".  run_gen answers it with the
+// finish-stopped DONE (a prompt still being read says DONE 0 ... stopped), not an ERR - only the engine sets it,
+// when its own poll fired, so a step that fails for any other reason keeps its own error text and stays an ERR.
+inline constexpr const char* kC3StoppedErr = "stopped";
+
+// The two lines one progress point prints: the protocol's PP on stdout (server.py's parser reads it as the live
+// prompt counter, the silence heartbeat and the next chunk's allowance) and the [c3] log twin on stderr (where
+// the [c3] perf line goes).  ms is elapsed since the prefill started, tok_s the cumulative mean.
+inline std::string c3_pp_line(size_t done, size_t total, double ms, double tok_s) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "PP %zu %zu %.0f %.1f", done, total, ms, tok_s);
+    return std::string(buf);
+}
+
+inline std::string c3_pp_log_line(size_t done, size_t total, double ms, double tok_s) {
+    char buf[80];
+    std::snprintf(buf, sizeof buf, "[c3] pp: %zu/%zu (%.0f ms, %.1f tok/s)", done, total, ms, tok_s);
+    return std::string(buf);
 }
 
 struct C3GenRequest {
@@ -300,6 +329,12 @@ class C3ServeSession {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<int> generated;
         if (!step_(req, generated, first, err)) {
+            if (err == kC3StoppedErr) {  // the engine aborted the prefill on the stop hook: the prompt-stop
+                                         // answer, not a failure - the same shape the post-step stop below says
+                emit_done(0, pt, C3Finish::Stopped, elapsed_ms(t0), 0.0);
+                fire_gen_done(0, pt, 0.0);
+                return;
+            }
             say_err(err);
             return;
         }

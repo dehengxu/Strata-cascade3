@@ -147,18 +147,24 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <list>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -684,6 +690,17 @@ public:
     uint64_t expert_bytes_loaded() const { return experts_.bytes_loaded(); }
     uint64_t expert_pairs_loaded() const { return experts_.pairs_loaded(); }
 
+    // The host's prefill hooks (call once, before the session runs).  stop: polled between chunks
+    // of kC3PrefillChunk prompt tokens - true aborts the read, the step answers kC3StoppedErr and
+    // the request ends DONE 0 ... stopped.  progress: fired at the same chunk boundaries and once
+    // when the prompt ends - the host prints the PP line and the [c3] log twin there.  An empty
+    // stop never stops (the tests' default); an empty progress prints nothing.
+    void set_prefill_hooks(std::function<bool()> stop,
+                           std::function<void(size_t done, size_t total, double ms, double tok_s)> progress) {
+        prefill_stop_ = std::move(stop);
+        prefill_progress_ = std::move(progress);
+    }
+
 private:
     bool step_impl(const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
                    std::string& err) {
@@ -707,9 +724,28 @@ private:
                 err = "empty_prompt";
                 return false;
             }
-            for (const int tok : req.prompt)
-                if (!run_token(tok, err)) return false;
-            next_id = sample(req);
+            const size_t n_prompt = req.prompt.size();
+            const auto pp_t0 = std::chrono::steady_clock::now();
+            auto pp_fire = [&](size_t done) {   // the family's prefill-progress point (PP on stdout,
+                if (!prefill_progress_) return; // the [c3] twin on stderr - the host's printer)
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - pp_t0).count();
+                prefill_progress_(done, n_prompt, ms, ms > 0.0 ? static_cast<double>(done) * 1000.0 / ms : 0.0);
+            };
+            size_t pp_done = 0;
+            for (size_t i = 0; i < n_prompt; ++i) {
+                if (prefill_stop_ && prefill_stop_()) {  // a STOP mid-prompt ends the read at this
+                    err = c3serve::kC3StoppedErr;        // chunk; the slot state waits for the next
+                    return false;                        // request's reset, as a failed step's does
+                }
+                if (!run_token(req.prompt[i], err)) return false;
+                if ((i + 1) % c3serve::kC3PrefillChunk == 0) {
+                    pp_fire(i + 1);
+                    pp_done = i + 1;
+                }
+            }
+            if (pp_done != n_prompt) pp_fire(n_prompt);  // the completion point (a boundary duplicate
+            next_id = sample(req);                       // is skipped: the boundary already fired)
             return true;
         }
         if (!run_token(generated.back(), err)) return false;
@@ -1064,6 +1100,10 @@ private:
     int cur_pos_ = 0;
     int requests_ = 0;
     uint64_t rng_ = 0;
+
+    // the prefill's host hooks (set_prefill_hooks)
+    std::function<bool()> prefill_stop_;
+    std::function<void(size_t, size_t, double, double)> prefill_progress_;
     std::vector<float> x_;
     std::vector<float> logits_;
     std::vector<float> prob_;   // the sampling workspace (one per step, reused)
@@ -1266,6 +1306,75 @@ std::string backend_diagnostics() {
 }
 
 #endif  // C3_MAIN_WITH_CUDA && !STRATA_CASCADE3_HAS_GPU_ENGINE (the probe-only CUDA backend)
+
+// The serve loop with a STOP reader ------------------------------------------------
+//
+// C3ServeSession::run() is single-threaded - it reads stdin itself - so a STOP written while a GEN runs would sit
+// in the pipe until the request ends.  The shipped engine's shape is the family's (nc_main.cpp run_serve): one
+// reader thread owns stdin; a STOP calls session.request_stop() the moment it arrives (the running request's
+// prefill loop polls that flag between its 64-token chunks, and the session checks it between decode steps);
+// every other line is queued for the main loop, which drives session.handle_line() - the header's documented
+// threaded-host mode.  A QUIT/EXIT cancels the running request first (the STOP the reader sets), then ends the
+// session from the queue; an EOF ends it after the running request, as run()'s own getline would.  Returns what
+// run() returns: 0 on QUIT, EXIT or EOF; a bad line only errors.
+//
+// Both serve paths use it (the CPU references and the GPU engine), so it sits outside the GPU block below.
+int run_session_with_stop_reader(c3serve::C3ServeSession& session) {
+    struct Queue {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> cmds;
+        bool eof = false;
+    } q;
+
+    std::thread reader([&q, &session]() {
+        std::string ln;
+        while (std::getline(std::cin, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.empty()) continue;
+            if (ln == "STOP") {                      // never queued: it must reach the running request now
+                session.request_stop();
+                continue;
+            }
+            if (ln == "QUIT" || ln == "EXIT") {      // cancel the running request, then end the session
+                session.request_stop();
+                {
+                    std::lock_guard<std::mutex> lk(q.mu);
+                    q.cmds.push_back(std::move(ln));
+                }
+                q.cv.notify_one();
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lk(q.mu);
+                q.cmds.push_back(std::move(ln));
+            }
+            q.cv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(q.mu);
+            q.eof = true;
+        }
+        q.cv.notify_all();
+    });
+
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(q.mu);
+            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+            if (q.cmds.empty()) {                    // EOF: the clean end (handle_eof is run()'s own exit)
+                session.handle_eof();
+                break;
+            }
+            line = std::move(q.cmds.front());
+            q.cmds.pop_front();
+        }
+        if (!session.handle_line(line)) break;       // QUIT/EXIT: run()'s 0
+    }
+    reader.join();
+    return 0;
+}
 
 #if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
 
@@ -1825,6 +1934,13 @@ public:
     bool pack_trunk_dequant() const { return pack_.trunk_dequant(); }
     uint64_t expert_bytes() const { return expert_bytes_; }
 
+    // The host's prefill hooks - the CPU engine's set_prefill_hooks, the same contract (see there).
+    void set_prefill_hooks(std::function<bool()> stop,
+                           std::function<void(size_t done, size_t total, double ms, double tok_s)> progress) {
+        prefill_stop_ = std::move(stop);
+        prefill_progress_ = std::move(progress);
+    }
+
     // The checkpoint -> the card: validate every header, upload the trunk, size the expert
     // pool from the free VRAM, init the engine, attach, and fill the pinned expert store.
     bool load(const std::string& model_dir, double vram_experts_mb, std::string& err) {
@@ -1900,10 +2016,31 @@ public:
             }
             int tok = 0;
             const size_t n_prompt = req.prompt.size();
+            const auto pp_t0 = std::chrono::steady_clock::now();
+            auto pp_fire = [&](size_t done) {   // the CPU path's pp_fire, the same shape
+                if (!prefill_progress_) return;
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - pp_t0).count();
+                prefill_progress_(done, n_prompt, ms, ms > 0.0 ? static_cast<double>(done) * 1000.0 / ms : 0.0);
+            };
+            size_t pp_done = 0;
             for (size_t i = 0; i < n_prompt; ++i) {
+                if (prefill_stop_ && prefill_stop_()) {
+                    // The stop fired mid-prompt: stop enqueueing and quiesce the stream once, so the
+                    // next request's reset_slot_ never interleaves with this one's enqueued kernels
+                    // (the prefill's mid-prompt steps are enqueue-only since the skip-lm_head change).
+                    cudaStreamSynchronize(stream_);
+                    err = c3serve::kC3StoppedErr;
+                    return false;
+                }
                 const bool need_logits = (i + 1 == n_prompt);
                 if (!decode_tok_(cur_slot_, req.prompt[i], tok, err, need_logits)) return false;
+                if ((i + 1) % c3serve::kC3PrefillChunk == 0) {
+                    pp_fire(i + 1);
+                    pp_done = i + 1;
+                }
             }
+            if (pp_done != n_prompt) pp_fire(n_prompt);
             next_id = tok;
             return true;
         }
@@ -2533,6 +2670,10 @@ private:
     int cur_slot_ = 0;
     int requests_ = 0;
     bool loaded_ = false;
+
+    // the prefill's host hooks (set_prefill_hooks)
+    std::function<bool()> prefill_stop_;
+    std::function<void(size_t, size_t, double, double)> prefill_progress_;
 };
 
 // The cuda serve path: the card check, the engine load, the warmup decode, then the same
@@ -2684,7 +2825,19 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
         std::cin, std::cout, opts,
         [&engine](const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
                   std::string& err) { return engine.step(req, generated, next_id, err); });
-    return session.run();
+    // The prefill's progress and prompt-stop: the session's own STOP flag is the one flag - the STOP line the
+    // loop reads and the reader thread's STOP (run_session_with_stop_reader above) both land on it.  The
+    // progress printer puts the protocol's PP line on stdout (serve's parser) and the [c3] twin on stderr
+    // (where the [c3] perf line goes; the protocol's stdout stays the session's).
+    engine.set_prefill_hooks(
+        [&session] { return session.stop_requested(); },
+        [](size_t done, size_t total, double ms, double tok_s) {
+            std::printf("%s\n", c3serve::c3_pp_line(done, total, ms, tok_s).c_str());
+            std::fflush(stdout);
+            std::fprintf(stderr, "%s\n", c3serve::c3_pp_log_line(done, total, ms, tok_s).c_str());
+            std::fflush(stderr);
+        });
+    return run_session_with_stop_reader(session);
 }
 
 #endif  // STRATA_CASCADE3_HAS_GPU_ENGINE
@@ -2757,7 +2910,16 @@ int run_serve_cpu(const Args& a, const C3Config& cfg, const std::string& gpu_fie
         std::cin, std::cout, opts,
         [&engine](const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
                   std::string& err) { return engine.step(req, generated, next_id, err); });
-    return session.run();
+    // The CPU path's wiring of the same two hooks (see the GPU path above for the shape).
+    engine.set_prefill_hooks(
+        [&session] { return session.stop_requested(); },
+        [](size_t done, size_t total, double ms, double tok_s) {
+            std::printf("%s\n", c3serve::c3_pp_line(done, total, ms, tok_s).c_str());
+            std::fflush(stdout);
+            std::fprintf(stderr, "%s\n", c3serve::c3_pp_log_line(done, total, ms, tok_s).c_str());
+            std::fflush(stderr);
+        });
+    return run_session_with_stop_reader(session);
 }
 
 // ---- main ---------------------------------------------------------------------
