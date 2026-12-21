@@ -871,7 +871,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
+from strata_control import cascade3_family, cascade3_fit, custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -8603,7 +8603,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     tag = cfg_path.stem[len("strata-"):]
     if custom_models.is_custom_cfg(cfg):               # a custom build is read as the published size it is run as (base_family, base_model), whatever its own tag says
         tag = custom_models.FAMILY_TAGS.get(cfg["base_family"], "") + str(cfg.get("base_model") or "")
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}
     own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
@@ -8644,7 +8644,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES) | set(CASCADE3_FAMILIES)
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -15787,6 +15787,60 @@ def mac_inkling_setup(a) -> int:
     return install_inkling2(a, a.family or inkling_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+#: NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (30B-A3B Mamba-2 + NoPE GQA + MoE, native Q4G32 .c3q pack, strata-cascade3 engine component).
+CASCADE3_FAMILIES = {
+    cascade3_family.FAMILY: {
+        "title": cascade3_family.TITLE, "by": cascade3_family.BY, "tag": cascade3_family.TAG,
+        "name": cascade3_family.FAMILY, "arch": cascade3_family.ARCH, "cascade3": True, "vision": False,
+        "about": "a 30B-A3B hybrid Mamba-2/MoE model (OpenMDW-1.1, native Q4G32 19.51 GiB .c3q pack, 131K context): NVIDIA CUDA 13 engine",
+        "license": cascade3_family.LICENSE_NOTE,
+        "models": {b: {"about": cascade3_family.BUILD_ABOUT[b], "ram_gb": cascade3_fit.MIN_RAM_GIB} for b in cascade3_family.BUILDS},
+    },
+}
+
+
+def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Install Nemotron-Labs-Cascade-3-30B-A3B (Q4G32 .c3q pack + tokenizer + strata-cascade3 engine)."""
+    if hip or amd:
+        fail("Nemotron-Labs-Cascade-3-30B-A3B currently runs on NVIDIA CUDA 13 cards only.")
+    from strata_control import shape_engine
+    base_url = (cascade3_family.load_sources().get("sources") or [{}])[0].get("base", "").rstrip("/")
+    model_dir = Path(getattr(a, "data_dir", None) or data_dir()) / "models" / cascade3_family.FAMILY
+    model_dir.mkdir(parents=True, exist_ok=True)
+    pack_path = model_dir / cascade3_family.PACK_FILE
+    if getattr(a, "model_path", None):
+        cand = Path(a.model_path)
+        pack_path = cand if cand.is_file() else (cand / cascade3_family.PACK_FILE)
+    if not pack_path.is_file():
+        if not base_url:
+            fail("No download source is configured for Cascade-3 (terminal/data/cascade3-sources.json).")
+        say(f"Downloading {cascade3_family.PACK_FILE} ({cascade3_family.FILES[cascade3_family.PACK_FILE][0] / 2**30:.2f} GiB)...")
+        download_file(f"{base_url}/{cascade3_family.PACK_FILE}", pack_path)
+    for fname in cascade3_family.TOKENIZER_NEEDED:
+        dest = model_dir / fname
+        if not dest.is_file() and base_url:
+            download_file(f"{base_url}/{fname}", dest)
+    ctx = int(getattr(a, "context", None) or cascade3_family.DEFAULT_CONTEXT)
+    ctx = max(4096, min(ctx, cascade3_family.MAX_CONTEXT))
+    cfg = {
+        "model_name": cascade3_family.TAG + cascade3_family.DEFAULT_BUILD.lower(),
+        "title": cascade3_family.TITLE,
+        "arch": cascade3_family.ARCH,
+        "family": cascade3_family.FAMILY,
+        "backend": "cuda",
+        "exe": f"component:{cascade3_family.COMPONENT}",
+        "args": cascade3_fit.engine_args(str(pack_path), backend="cuda", ctx=ctx, slots=1),
+        "tokenizer_dir": str(model_dir),
+        "port": int(port or 8080),
+        "host": "127.0.0.1",
+    }
+    shape_engine.ensure_shape(cascade3_family.SHAPE, title=cascade3_family.TITLE)
+    out_cfg = cfg_dir() / f"strata-{cascade3_family.TAG}{cascade3_family.DEFAULT_BUILD.lower()}.json"
+    write_config(out_cfg, cfg)
+    say(f"Saved Cascade-3 run config to {out_cfg}")
+    return cfg
+
+
 #: Mistral 5 NemoChonk-Nano-95B-A7B (95B-A6.7B, `.strata` v1.2 / v3.1, Tekken v15): two builds (Ultra, Compact), the Vision shard and the DMTP5 drafter shard, the engine program strata-nemochonk (component,
 #: shape "nemochonk"), which places the experts by the PC's memory (strata_control/nemochonk_fit.py).  Its own installer, install_nemochonk; files, sizes and sources are strata_control/nemochonk_family.py.
 #: Files a person already has also run (the community GGUF builds and the original safetensors folder, PR #10138's formats): they are `legacy_models` here, never listed for download.
@@ -17062,6 +17116,8 @@ def main() -> int:
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in NEMOCHONK_FAMILIES:                   # NemoChonk-Nano-95B-A7B: its own engine program (strata-nemochonk), Ultra or Compact, the memory tier by the PC, its own steps 2-7
         return install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in CASCADE3_FAMILIES:                    # Nemotron-Labs-Cascade-3-30B-A3B: its own engine program (strata-cascade3), Q4G32 .c3q pack
+        return install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
         return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
