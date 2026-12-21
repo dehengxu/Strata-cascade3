@@ -935,6 +935,7 @@ class StrataEngine:
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
+        self.cascade3_engine = cascade3_kind.is_cascade3_exe(exe)      # Nemotron-Labs-Cascade-3-30B-A3B (serve/cascade3_kind.py)
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine) and k == "--model")}
@@ -4858,6 +4859,9 @@ class Service:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
         self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
+        self.cascade3 = getattr(engine, "cascade3_engine", False) is True      # the Cascade-3 engine: stop tokens 2 & 11 (</s>)
+        if self.cascade3:
+            self.stop_ids = set(self.stop_ids) | set(cascade3_kind.EOS_TOKEN_IDS)
         if self.nemochonk:
             self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
@@ -5173,7 +5177,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "cascade3", False) and asked_l in cascade3_kind.MODEL_IDS):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
