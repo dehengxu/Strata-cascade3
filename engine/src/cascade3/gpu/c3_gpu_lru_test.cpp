@@ -297,7 +297,7 @@ void test_guards_and_helpers() {
     check(cfg.expert_dtype == C3GpuExpertDtype::BF16,
           "the default config's routed experts are BF16 (the checkpoint path)");
     check_eq(cfg.n_slots, 1, "the default config: one slot");
-    check_eq(cfg.kv_capacity, 131072, "the default config: full context");
+    check_eq(cfg.kv_capacity, 1048576, "the default config: the model's trained context ceiling");
     check_eq((long long)cfg.block_kinds.size(), 52, "the default config: 52 blocks");
     int nm = 0, na = 0, ne = 0;
     for (const BlockKind k : cfg.block_kinds) {

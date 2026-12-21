@@ -339,18 +339,19 @@ void test_config_and_plan() {
           "the planner's block counts are the config's");
     check(c3plan::HIDDEN_SIZE == cfg.hidden_size && c3plan::VOCAB_SIZE == cfg.vocab_size &&
               c3plan::CONTEXT_LENGTH == cfg.context_length,
-          "the planner's widths are the config's (2688 / 131072 / 131072)");
+          "the planner's widths are the config's (2688 / 131072 / 1048576)");
     check(c3plan::EXPERTS_PER_MOE == cfg.n_experts && c3plan::TOTAL_EXPERTS == cfg.n_experts * cfg.num_moe,
           "the expert counts agree: 128 per MoE block, 2944 total");
     check(c3plan::MAMBA2_STATE_BYTES_PER_SLOT == cfg.mamba2_state_bytes_per_slot(),
           "the Mamba-2 state rate agrees: 49'930'240 B/slot");
     check(c3plan::KV_BYTES_PER_TOKEN == cfg.kv_bytes_per_token(), "the KV rate agrees: 6'144 B/token/slot");
 
-    // The RTX 5060 Ti scenario, the one the fork serves on: Q4_K_M 4.5/4.5 bpw, the config's full
-    // context, one slot, 16 GiB minus the 512 MiB reserve, 64 GiB of host to pin into.
+    // The RTX 5060 Ti scenario, the one the fork serves on: Q4_K_M 4.5/4.5 bpw, a 131072-token
+    // working context (the model's ceiling is 1048576; --ctx picks the working one), one slot,
+    // 16 GiB minus the 512 MiB reserve, 64 GiB of host to pin into.
     C3PlanInput in;
     in.expert_bpw = in.trunk_bpw = 4.5;
-    in.max_ctx = cfg.context_length;
+    in.max_ctx = 131072;
     in.n_slots = 1;
     in.vram_bytes = static_cast<uint64_t>(16) << 30;
     in.vram_reserve_bytes = static_cast<uint64_t>(512) << 20;

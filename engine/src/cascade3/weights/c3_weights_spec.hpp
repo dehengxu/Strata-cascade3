@@ -73,7 +73,10 @@ enum class WeightKind : uint8_t {
 struct C3WeightsConfig {
     int hidden_size = 2688;
     int vocab_size = 131072;
-    int context_length = 131072;
+    // The model's trained context ceiling (config.json's max_position_embeddings = 1048576, and
+    // the GGUF's nemotron_h_moe.context_length is 1048576 too).  The old 131072 here did not
+    // match either.
+    int context_length = 1048576;
     int n_heads = 32;
     int n_kv_heads = 2;
     int head_dim = 128;

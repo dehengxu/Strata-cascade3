@@ -35,7 +35,10 @@ inline constexpr int NUM_ATTENTION = 6;
 inline constexpr int NUM_MOE = 23;
 inline constexpr int HIDDEN_SIZE = 2688;
 inline constexpr int VOCAB_SIZE = 131072;
-inline constexpr int CONTEXT_LENGTH = 131072;  // the config's context, the KV sizing's ceiling
+inline constexpr int CONTEXT_LENGTH = 1048576;  // the model's trained context ceiling (config.json's max_position_embeddings); --ctx picks the working context below it
+// The working context the engine serves at when --ctx says nothing.  It is a choice, not a limit:
+// the ceiling above is what --ctx may approach.
+inline constexpr int DEFAULT_WORKING_CTX = 131072;
 inline constexpr int EXPERTS_PER_MOE = 128;
 inline constexpr int TOTAL_EXPERTS = NUM_MOE * EXPERTS_PER_MOE;  // 2944 routed experts
 inline constexpr int MOE_INTERMEDIATE = 1856;                    // routed expert: hidden -> 1856 -> hidden
@@ -108,7 +111,10 @@ struct C3PlanInput {
     double expert_bpw = 4.5;
     double trunk_bpw = 4.5;
     // The runtime shape: the KV cache and the Mamba-2 states scale with both, the weights do not.
-    long long max_ctx = CONTEXT_LENGTH;  // tokens per slot
+    // The default is the DEFAULT working context (131072), not the model's ceiling (CONTEXT_LENGTH):
+    // --ctx picks the working one, and a plan that assumed the ceiling would describe a card that
+    // cannot hold it.
+    long long max_ctx = DEFAULT_WORKING_CTX;  // tokens per slot
     int n_slots = 1;                     // parallel slots; each holds its own KV and Mamba-2 state
     // The memory the plan may use.  16 GiB is the RTX 5060 Ti, this plan's home card; the reserve is desktop and
     // scratch the engine must not touch; the host budget is what may be pinned for the overflow experts.

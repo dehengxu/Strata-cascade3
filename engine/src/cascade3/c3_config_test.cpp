@@ -71,8 +71,8 @@ static bool test_dims() {
         check(false, "the default config builds: " + err);
         return false;
     }
-    check(cfg.hidden_size == 2688 && cfg.vocab_size == 131072 && cfg.context_length == 131072,
-          "hidden 2688, vocab 131072, context 131072");
+    check(cfg.hidden_size == 2688 && cfg.vocab_size == 131072 && cfg.context_length == 1048576,
+          "hidden 2688, vocab 131072, context 1048576 (the trained ceiling)");
     check(!cfg.tied_embeddings, "untied lm_head");
     check(cfg.n_heads == 32 && cfg.n_kv_heads == 2 && cfg.head_dim == 128, "attention: 32 Q heads, 2 KV heads (GQA), head dim 128");
     check(!cfg.use_rope, "NoPE: causal attention, no rotary");

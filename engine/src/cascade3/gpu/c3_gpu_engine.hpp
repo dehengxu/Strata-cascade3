@@ -94,7 +94,7 @@ enum class C3GpuExpertDtype { BF16, Q4G32 };
 // not restated here.
 struct C3GpuConfig {
     int n_slots = 1;                     // parallel slots; each holds its own Mamba-2 state and KV planes
-    int kv_capacity = 131072;            // tokens per slot (the config's context_length)
+    int kv_capacity = 1048576;            // tokens per slot (the model's trained context ceiling; --ctx lowers it)
     std::vector<BlockKind> block_kinds;  // one per block, in dispatch order
     C3GpuExpertDtype expert_dtype = C3GpuExpertDtype::BF16;  // the routed experts' storage (see the enum)
 
@@ -729,7 +729,7 @@ private:
 inline C3GpuConfig C3GpuConfig::cascade3_default() {
     C3GpuConfig c;
     c.n_slots = 1;
-    c.kv_capacity = 131072;  // the config's context_length
+    c.kv_capacity = 1048576;  // the model's trained context ceiling; --ctx lowers it
     std::vector<BlockSpec> blocks;
     int nm = 0, na = 0, ne = 0;
     std::string parse_err;

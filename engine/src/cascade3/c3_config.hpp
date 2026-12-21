@@ -65,7 +65,11 @@ struct C3Config {
     // Core dimensions (config.json)
     int hidden_size = 2688;
     int vocab_size = 131072;
-    int context_length = 131072;
+    // The model's TRAINED context ceiling (config.json's max_position_embeddings = 1048576), not a
+    // default to run at.  The engine's own `--ctx` picks the working context at start-up and is
+    // clamped to this; 131072 was the old constant here, which silently capped every serve at
+    // 128k no matter what `--ctx` asked for (see GpuEngine's kv_cap_).
+    int context_length = 1048576;
     float norm_eps = 1e-5f;         // every block's pre-norm RMSNorm
     bool tied_embeddings = false;   // untied lm_head
     int num_residuals = 1;          // a single residual stream (NemoChonk's three-wide stream is NemoChonk's)

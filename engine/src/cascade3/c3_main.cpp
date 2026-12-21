@@ -39,8 +39,10 @@
 //                        pack).
 //   --ctx N              the context ceiling per slot, in tokens (default 131072).  The
 //                        session caps every request at it; the plan line prints the KV cost.
-//                        A cuda serve caps it at the arch's context_length (the card-side KV
-//                        planes are sized up front, not grown on demand) and says so.
+//                        A cuda serve caps it at the model's trained ceiling (1048576, the
+//                        card-side KV planes are sized up front, not grown on demand) and
+//                        says so.  The card's free VRAM decides how much of the expert pool
+//                        survives that choice, so a larger --ctx costs decode speed.
 //   --slots N            parallel slots, each with its own Mamba-2 state and KV slice
 //                        (default 1).  A GEN takes the next slot round-robin and resets it:
 //                        the protocol has no conversation cache, so a request never reads a
@@ -198,7 +200,7 @@ constexpr bool kCompiledWithCuda = true;
 #else
 constexpr bool kCompiledWithCuda = false;
 #endif
-constexpr long long kDefaultCtx = 131072;            // the config's context_length
+constexpr long long kDefaultCtx = 131072;            // the default working context (the ceiling is the model's 1048576)
 constexpr double kDefaultExpertCacheMb = 4096.0;     // the serve default (the parity check's is 2048)
 constexpr double kDefaultVramExpertsMb = -1.0;       // -1: the pool fits the free VRAM (see the gpu section)
 
@@ -1976,6 +1978,9 @@ public:
     GpuEngine(const C3Config& cfg, int n_slots, long long ctx_asked)
         : cfg_(cfg), n_slots_(n_slots),
           slot_ckpts_(static_cast<size_t>(n_slots > 0 ? n_slots : 1)) {
+        // --ctx is the working context; the model's trained ceiling (cfg.context_length, 1048576)
+        // is the hard cap.  The old constant here was 131072, which clamped every serve at 128k
+        // no matter what --ctx asked for.
         kv_cap_ = ctx_asked < static_cast<long long>(cfg.context_length)
                       ? static_cast<int>(ctx_asked)
                       : cfg.context_length;
@@ -3030,7 +3035,7 @@ private:
 
     C3Config cfg_;
     int n_slots_ = 1;
-    int kv_cap_ = 131072;          // the arch's context_length, or --ctx when smaller
+    int kv_cap_ = 1048576;         // the model's trained ceiling; --ctx lowers it
     bool ctx_clamped_ = false;
     int prefill_chunk_cap_ = 0;    // the engine's chunk cap, queried once init_engine returns
 
