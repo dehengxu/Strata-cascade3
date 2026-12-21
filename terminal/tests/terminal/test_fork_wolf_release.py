@@ -478,11 +478,15 @@ class TrainFile(Scratch):
         self.assertIs(inkling_kind.wants_drafter({"args": []}), False)                # auto with nothing measured yet: off, and the probe is asked for
         self.assertIn("NemoChonk's drafter is DMTP5, and this option does not choose it: `--mtp on\\|off` does.", drafting)
         pack = "/models/" + nemochonk_family.MODEL_FILES["Ultra"]
-        for word in ("off", "dflash2", "mtp", "auto"):                               # the drafting word changes nothing in a NemoChonk start; --mtp off does
+        for word in ("dflash2", "mtp", "auto"):                                       # v0.2.36 (PR #10370): --drafting off turns DMTP5 off; the other words keep it
             cfg = runner.apply_nemochonk_choices({"backend": "cuda", nemochonk_family.DMTP5_CONFIG_KEY: "/models/d.strata"},
                                                  ["--model", pack, "--ctx", "4096", "--dmtp5", "/models/d.strata"],
                                                  settings.LaunchSettings(family="nemochonk", drafting=word))
             self.assertEqual(cfg["args"], ["--model", pack, "--ctx", "4096", "--dmtp5", "/models/d.strata"], word)
+        cfg = runner.apply_nemochonk_choices({"backend": "cuda", nemochonk_family.DMTP5_CONFIG_KEY: "/models/d.strata"},
+                                             ["--model", pack, "--ctx", "4096", "--dmtp5", "/models/d.strata"],
+                                             settings.LaunchSettings(family="nemochonk", drafting="off"))
+        self.assertEqual((cfg["args"], nemochonk_family.DMTP5_CONFIG_KEY in cfg), (["--model", pack, "--ctx", "4096"], False))
         cfg = runner.apply_nemochonk_choices({"backend": "cuda", nemochonk_family.DMTP5_CONFIG_KEY: "/models/d.strata"},
                                              ["--model", pack, "--ctx", "4096", "--dmtp5", "/models/d.strata"], settings.LaunchSettings(family="nemochonk", mtp="off"))
         self.assertEqual((cfg["args"], nemochonk_family.DMTP5_CONFIG_KEY in cfg), (["--model", pack, "--ctx", "4096"], False))
