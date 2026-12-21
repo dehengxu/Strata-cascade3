@@ -57,7 +57,11 @@ class TestCascade3Control(unittest.TestCase):
         self.assertTrue(shape_engine.exe_name("cascade3").startswith("strata-cascade3"))
         self.assertEqual(
             cascade3_kind.engine_args({"args": ["--pack", "/m/x.c3q", "--ctx", "4096"]}),
-            ["--serve", "--pack", "/m/x.c3q", "--ctx", "4096"],
+            ["--pack", "/m/x.c3q", "--ctx", "4096"],          # no --serve: the caller (StrataEngine) puts it first
+        )
+        self.assertEqual(
+            cascade3_kind.engine_args({"args": ["--serve", "--pack", "/m/x.c3q"]}),
+            ["--pack", "/m/x.c3q"],                            # a config that stores it: not doubled on the command line
         )
         self.assertEqual(cascade3_kind.sampling_keys({"temperature": 0.7}), "")
 
