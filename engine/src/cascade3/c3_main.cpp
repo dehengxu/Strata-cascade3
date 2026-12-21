@@ -226,6 +226,8 @@ struct Args {
     double expert_cache_mb = kDefaultExpertCacheMb;
     double vram_experts_mb = kDefaultVramExpertsMb;  // -1: derive the VRAM pool from free VRAM
     bool cpu_fallback = false;  // a failed cuda start serves on the CPU references instead of exiting
+    long long prefill_parity = 0;       // > 0: the --prefill-parity mode's prompt token count
+    std::string parity_tokens_file;     // the parity prompt's ids (default: a deterministic LCG)
 };
 
 void usage() {
@@ -234,8 +236,12 @@ void usage() {
         "\n"
         "usage:\n"
         "  strata-cascade3 --plan-only [--ctx N] [--slots N]\n"
-        "  strata-cascade3 --serve [--model-dir DIR | --pack FILE.c3q] [--backend cpu|cuda] [--ctx N]\n"
+        "  strata-cascade3 --serve [--model-dir DIR | --pack FILE.c3q] [--backend cpu|cuda] [--ctx N]"
+        "\n"
         "                  [--slots N] [--expert-cache-mb N] [--vram-experts-mb N] [--cpu-fallback]\n"
+        "  strata-cascade3 --prefill-parity N [--model-dir DIR | --pack FILE.c3q] [--ctx N]"
+        " [--slots N]\n"
+        "                  [--parity-tokens-file FILE]\n"
         "  strata-cascade3 --help\n"
         "\n"
         "  --model-dir DIR      the checkpoint directory (model.safetensors.index.json plus its\n"
@@ -264,6 +270,14 @@ void usage() {
         "                       the free VRAM after the trunk, the KV planes and the states)\n"
         "  --cpu-fallback       a failed cuda start serves on the CPU references instead of\n"
         "                       exiting 2\n"
+        "  --prefill-parity N   the parity mode: prefill N prompt tokens through the GPU\n"
+        "                       engine twice - once token-by-token (decode_step), once in\n"
+        "                       chunks (prefill_chunk) - and print the comparisons (the\n"
+        "                       first argmax, the hidden state, the Mamba-2 states, an 8-token\n"
+        "                       greedy continuation).  Needs a weight source and a card;\n"
+        "                       exit 0 on PASS, 1 on FAIL\n"
+        "  --parity-tokens-file FILE  the parity prompt's token ids, whitespace-separated\n"
+        "                       (default: a deterministic pseudo-random spread over the vocab)\n"
         "\n"
         "exit: 0 ran as asked, 2 an operational error.\n");
 }
@@ -337,12 +351,22 @@ Args parse_args(int argc, char** argv) {
             a.vram_experts_mb = v;
         } else if (name == "--cpu-fallback") {
             a.cpu_fallback = true;
+        } else if (name == "--prefill-parity") {
+            a.prefill_parity = int_value(name);
+            if (a.prefill_parity < 2) die("--prefill-parity needs at least 2 prompt tokens");
+        } else if (name == "--parity-tokens-file") {
+            a.parity_tokens_file = value(name);
         } else {
             die("unknown argument '" + arg + "' (try --help)");
         }
     }
     if (a.plan_only && a.serve) die("--plan-only and --serve are two modes; pick one");
-    if (!a.plan_only && !a.serve) die("pick a mode: --plan-only or --serve (try --help)");
+    if (!a.plan_only && !a.serve && a.prefill_parity <= 0)
+        die("pick a mode: --plan-only, --serve or --prefill-parity (try --help)");
+    if (a.prefill_parity > 0 && (a.plan_only || a.serve))
+        die("--prefill-parity is its own mode; drop --serve/--plan-only");
+    if (a.prefill_parity > 0 && a.model_dir.empty() && a.pack_path.empty())
+        die("--prefill-parity needs a weight source: --model-dir or --pack");
     if (!a.pack_path.empty() && !a.model_dir.empty())
         die("--pack and --model-dir are two weight sources; pass exactly one");
     return a;
@@ -1514,9 +1538,16 @@ int run_session_with_stop_reader(c3serve::C3ServeSession& session) {
 
 constexpr int kGpuFallBack = -1;  // run_serve_gpu's "serve on the CPU references" return
 constexpr uint64_t kGpuVramReserveBytes = static_cast<uint64_t>(512) << 20;  // the plan's reserve
+// The step scratch, the chunked prefill's scratch (the engine allocates its 256-token
+// chunk scratch up front, 86.7 MiB at this arch's widths) and the cuBLAS workspace.
 constexpr uint64_t kGpuScratchBytes =
-    static_cast<uint64_t>(32) << 20;  // the step's scratch plus the cuBLAS workspace
+    static_cast<uint64_t>(112) << 20;
 constexpr size_t kGpuStageBytes = static_cast<size_t>(16) << 20;  // the pinned H2D stage
+
+// The serve loop's prefill chunk size, in prompt tokens (the engine clamps every ask to
+// its own cap; 128 keeps the chunk scratch and the per-chunk readbacks comfortably sized
+// on a 16 GB card).
+constexpr int kC3ServePrefillChunk = 128;
 
 // The plan line's one unit is GiB; the pool and the per-expert numbers read better in MiB.
 std::string mib(uint64_t bytes) {
@@ -2088,9 +2119,11 @@ public:
         loaded_ = true;
         return true;
     }
-    // prefills the whole prompt (each decode_step's argmax is discarded but the last one's,
-    // which is the first generated token) and every later call feeds the last generated
-    // token.  Greedy only - the card computes the argmax; there are no logits to sample.
+    // prefills the whole prompt: the chunked prefill carries tokens 0..N-1 (the last
+    // chunk runs with need_logits, its last token's argmax is the first generated token),
+    // and every later call feeds the last generated token through decode_step.  Greedy
+    // only - the card computes the argmax; there are no logits to sample.  A one-token
+    // prompt skips the chunked path entirely (one decode_step, as before).
     bool step(const c3serve::C3GenRequest& req, const std::vector<int>& generated, int& next_id,
               std::string& err) {
         if (!loaded_) {
@@ -2152,17 +2185,40 @@ public:
                                   ms > 0.0 ? static_cast<double>(computed) * 1000.0 / ms : 0.0);
             };
             size_t pp_done = start;
-            for (size_t i = start; i < n_prompt; ++i) {
-                if (prefill_stop_ && prefill_stop_()) {
-                    cudaStreamSynchronize(stream_);
-                    err = c3serve::kC3StoppedErr;
-                    return false;
+            const size_t rem = n_prompt - start;
+            if (rem > 1 && prefill_chunk_cap_ > 1) {
+                const int chunk = kC3ServePrefillChunk < prefill_chunk_cap_
+                                      ? kC3ServePrefillChunk
+                                      : prefill_chunk_cap_;
+                size_t i = start;
+                while (i < n_prompt) {
+                    if (prefill_stop_ && prefill_stop_()) {
+                        cudaStreamSynchronize(stream_);
+                        err = c3serve::kC3StoppedErr;
+                        return false;
+                    }
+                    const size_t take = std::min<size_t>(static_cast<size_t>(chunk), n_prompt - i);
+                    const bool need_logits = (i + take == n_prompt);
+                    if (!prefill_chunk_(cur_slot_, req.prompt.data() + i, static_cast<int>(take),
+                                        tok, err, need_logits))
+                        return false;
+                    i += take;
+                    pp_fire(i);
+                    pp_done = i;
                 }
-                const bool need_logits = (i + 1 == n_prompt);
-                if (!decode_tok_(cur_slot_, req.prompt[i], tok, err, need_logits)) return false;
-                if ((i + 1) % c3serve::kC3PrefillChunk == 0) {
-                    pp_fire(i + 1);
-                    pp_done = i + 1;
+            } else {
+                for (size_t i = start; i < n_prompt; ++i) {
+                    if (prefill_stop_ && prefill_stop_()) {
+                        cudaStreamSynchronize(stream_);
+                        err = c3serve::kC3StoppedErr;
+                        return false;
+                    }
+                    const bool need_logits = (i + 1 == n_prompt);
+                    if (!decode_tok_(cur_slot_, req.prompt[i], tok, err, need_logits)) return false;
+                    if ((i + 1) % c3serve::kC3PrefillChunk == 0) {
+                        pp_fire(i + 1);
+                        pp_done = i + 1;
+                    }
                 }
             }
             if (pp_done != n_prompt) pp_fire(n_prompt);
@@ -2190,10 +2246,167 @@ public:
         return true;
     }
 
+    // The chunked-vs-sequential parity check (--prefill-parity's engine side): the same
+    // prompt through both prefill paths from a reset slot, then the measured numbers -
+    // the post-prefill first argmax token, the last token's pre-final-norm hidden state,
+    // the slot's whole Mamba-2 conv and SSM state, and an 8-token greedy continuation off
+    // each path's end state.  Prints one row per comparison (max_abs / mean_abs / cos) and
+    // a PASS/FAIL verdict; `pass` carries the verdict.  Returns false only on an engine
+    // error (err says which) - a parity miss is the tool's output, not an error.
+    bool prefill_parity(int n_tokens, const std::string& tokens_file, bool& pass, std::string& err) {
+        using D = C3Mamba2Dims;
+        pass = false;
+        if (!loaded_) {
+            err = "model_not_loaded";
+            return false;
+        }
+        const size_t d_model = static_cast<size_t>(cfg_.hidden_size);
+
+        // The prompt: a file's whitespace-separated ids, or a deterministic LCG over the vocab.
+        std::vector<int> prompt(static_cast<size_t>(n_tokens));
+        if (!tokens_file.empty()) {
+            std::ifstream in(tokens_file);
+            if (!in) {
+                err = "parity tokens file: " + tokens_file + ": cannot open";
+                return false;
+            }
+            size_t i = 0;
+            long long v = 0;
+            while (i < prompt.size() && (in >> v)) prompt[i++] = static_cast<int>(v);
+            if (i < prompt.size()) {
+                err = "parity tokens file: " + tokens_file + ": " + std::to_string(i) +
+                      " ids, want " + std::to_string(n_tokens);
+                return false;
+            }
+        } else {
+            unsigned long long lcg = 0x2545F4914F6CDD1Dull;
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+                prompt[i] = static_cast<int>(
+                    (lcg >> 33) % static_cast<unsigned long long>(cfg_.vocab_size));
+            }
+        }
+
+        const int chunk = kC3ServePrefillChunk < prefill_chunk_cap_ ? kC3ServePrefillChunk
+                                                                    : prefill_chunk_cap_;
+        const int n_chunks = static_cast<int>((prompt.size() + static_cast<size_t>(chunk) - 1) /
+                                              static_cast<size_t>(chunk));
+
+        // One comparison row's math over two same-length host buffers.
+        auto row = [](const char* label, const std::vector<float>& a, const std::vector<float>& b,
+                      double* cos_out) {
+            double max_abs = 0.0, sum_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                const double ad = d < 0 ? -d : d;
+                if (ad > max_abs) max_abs = ad;
+                sum_abs += ad;
+                dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+                na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+            }
+            const double cs =
+                (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+            std::printf("[c3] parity: %-14s max_abs %.4g  mean_abs %.4g  cos %.9f\n", label,
+                        max_abs, sum_abs / static_cast<double>(a.size()), cs);
+            if (cos_out) *cos_out = cs;
+        };
+
+        // The snapshot buffers (the conv pool is ~1.7 MiB a slot, the SSM pool ~48 MiB).
+        std::vector<float> conv_a(static_cast<size_t>(cfg_.num_mamba) *
+                                  static_cast<size_t>(D::kConvStatePerSlot));
+        std::vector<float> ssm_a(static_cast<size_t>(cfg_.num_mamba) *
+                                 static_cast<size_t>(D::kSsmStatePerSlot));
+        std::vector<float> conv_b(conv_a.size()), ssm_b(ssm_a.size());
+        std::vector<float> hid_a(d_model), hid_b(d_model);
+
+        int first_a = 0, first_b = 0;
+        std::vector<int> cont_a, cont_b;
+        cont_a.reserve(8);
+        cont_b.reserve(8);
+
+        // Path A: the sequential prefill, one decode_step per token (need_logits on the
+        // last only, PR #118's shape), then its snapshots and its continuation.
+        if (!reset_slot_(0, err)) return false;
+        {
+            int tok = 0;
+            for (size_t i = 0; i + 1 < prompt.size(); ++i)
+                if (!decode_tok_(0, prompt[i], tok, err, false)) return false;
+            if (!decode_tok_(0, prompt.back(), tok, err, true)) return false;
+            first_a = tok;
+        }
+        if (gpu::bridge::c3_gpu_bridge_debug_read_hidden(eng_, 0, hid_a.data(), stream_) != 0 ||
+            gpu::bridge::c3_gpu_bridge_debug_read_states(eng_, 0, conv_a.data(), ssm_a.data(),
+                                                         stream_) != 0) {
+            err = "gpu parity: the sequential snapshot failed";
+            return false;
+        }
+        for (int g = 0; g < 8; ++g) {
+            int tok = 0;
+            if (!decode_tok_(0, g == 0 ? first_a : cont_a.back(), tok, err)) return false;
+            cont_a.push_back(tok);
+        }
+
+        // Path B: the chunked prefill, then its snapshots and its continuation.
+        if (!reset_slot_(0, err)) return false;
+        {
+            size_t i = 0;
+            int tok = 0;
+            while (i < prompt.size()) {
+                const size_t take = std::min<size_t>(static_cast<size_t>(chunk),
+                                                     prompt.size() - i);
+                const bool need_logits = (i + take == prompt.size());
+                if (!prefill_chunk_(0, prompt.data() + i, static_cast<int>(take), tok, err,
+                                    need_logits))
+                    return false;
+                i += take;
+            }
+            first_b = tok;
+        }
+        if (gpu::bridge::c3_gpu_bridge_debug_read_hidden(eng_, 0, hid_b.data(), stream_) != 0 ||
+            gpu::bridge::c3_gpu_bridge_debug_read_states(eng_, 0, conv_b.data(), ssm_b.data(),
+                                                         stream_) != 0) {
+            err = "gpu parity: the chunked snapshot failed";
+            return false;
+        }
+        for (int g = 0; g < 8; ++g) {
+            int tok = 0;
+            if (!decode_tok_(0, g == 0 ? first_b : cont_b.back(), tok, err)) return false;
+            cont_b.push_back(tok);
+        }
+
+        // The numbers.
+        std::printf("[c3] parity: n=%d tokens, chunk=%d (%d chunk%s), vocab %d\n", n_tokens,
+                    chunk, n_chunks, n_chunks == 1 ? "" : "s", cfg_.vocab_size);
+        std::printf("[c3] parity: first argmax   seq=%d chunked=%d %s\n", first_a, first_b,
+                    first_a == first_b ? "MATCH" : "DIFFER");
+        double cos_h = 0.0, cos_conv = 0.0, cos_s = 0.0;
+        row("hidden", hid_a, hid_b, &cos_h);
+        row("mamba conv", conv_a, conv_b, &cos_conv);
+        row("mamba ssm", ssm_a, ssm_b, &cos_s);
+        const bool cont_match = cont_a == cont_b;
+        std::printf("[c3] parity: continuation  8 tokens %s\n", cont_match ? "MATCH" : "DIFFER");
+        if (!cont_match) {
+            std::printf("[c3] parity:   seq     ");
+            for (int t : cont_a) std::printf("%d ", t);
+            std::printf("\n[c3] parity:   chunked ");
+            for (int t : cont_b) std::printf("%d ", t);
+            std::printf("\n");
+        }
+        pass = first_a == first_b && cont_match && cos_h >= 0.999 && cos_conv >= 0.999 &&
+               cos_s >= 0.999;
+        std::printf("[c3] parity: %s (gates: argmax equal, continuation equal, hidden/conv/ssm "
+                    "cos >= 0.999)\n",
+                    pass ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        return true;
+    }
+
     // ---- the startup log's numbers ----
 
     int kv_capacity() const { return kv_cap_; }
     bool ctx_clamped() const { return ctx_clamped_; }
+    int prefill_chunk_cap() const { return prefill_chunk_cap_; }
     size_t trunk_bytes() const { return trunk_.bytes; }
     size_t engine_vram_bytes() const { return gpu::bridge::c3_gpu_bridge_vram_bytes(eng_); }
     size_t engine_pinned_bytes() const { return gpu::bridge::c3_gpu_bridge_pinned_bytes(eng_); }
@@ -2630,6 +2843,7 @@ private:
             return false;
         }
         gpu::bridge::c3_gpu_bridge_attach_weights(eng_, trunk_.trunk);
+        prefill_chunk_cap_ = gpu::bridge::c3_gpu_bridge_prefill_chunk_max(eng_);
         return true;
     }
 
@@ -2814,12 +3028,40 @@ private:
         return true;
     }
 
+    // The chunked prefill's serve-side shape of prefill_chunk: the same token and KV
+    // checks decode_tok_ makes (over the whole chunk), the same error shapes.
+    bool prefill_chunk_(int slot, const int* tokens, int n_tokens, int& out, std::string& err,
+                        bool need_logits) {
+        for (int i = 0; i < n_tokens; ++i)
+            if (tokens[i] < 0 ||
+                static_cast<long long>(tokens[i]) >= static_cast<long long>(cfg_.vocab_size)) {
+                err = "token_out_of_range";
+                return false;
+            }
+        if (gpu::bridge::c3_gpu_bridge_kv_pos(eng_, slot) + n_tokens > kv_cap_) {
+            err = "gpu prefill_chunk: the slot's KV planes are full";
+            return false;
+        }
+        const int rc = gpu::bridge::c3_gpu_bridge_prefill_chunk(eng_, slot, tokens, n_tokens,
+                                                                need_logits ? &out : nullptr,
+                                                                stream_, need_logits);
+        if (rc != 0) {
+            err = std::string("gpu prefill_chunk: ") + cudaGetErrorString(static_cast<cudaError_t>(rc));
+            if (pool_slots() == 0)
+                err += " (the VRAM expert pool is empty: --vram-experts-mb 0 leaves no slot for a "
+                       "routed expert)";
+            return false;
+        }
+        return true;
+    }
+
     // ---- state ----
 
     C3Config cfg_;
     int n_slots_ = 1;
     int kv_cap_ = 131072;          // the arch's context_length, or --ctx when smaller
     bool ctx_clamped_ = false;
+    int prefill_chunk_cap_ = 0;    // the engine's chunk cap, queried once init_engine returns
 
     WeightSource src_;
     PackSource pack_;                         // the --pack weight source (the quant serve)
@@ -2841,18 +3083,16 @@ private:
     int requests_ = 0;
     bool loaded_ = false;
 
-<<<<<<< HEAD
     // the prefill's host hooks (set_prefill_hooks)
     std::function<bool()> prefill_stop_;
     std::function<void(size_t, size_t, double, double)> prefill_progress_;
-=======
+
     // the per-slot prompt-prefix checkpoints (c3_prefix_cache.hpp): the tokens + kv_pos
     // bookkeeping here, the Mamba-2 floats in the device buffer pairs (per slot, lazily
     // cudaMalloc'd on the first save)
     std::vector<C3PrefixCheckpoint> slot_ckpts_;
     std::vector<float*> ckpt_conv_dev_;  // [slot], nullptr until the first save
     std::vector<float*> ckpt_ssm_dev_;   // [slot], nullptr until the first save
->>>>>>> feat(cascade3): cache exact prompt-prefix checkpoints across GEN requests
 };
 
 // The cuda serve path: the card check, the engine load, the warmup decode, then the same
@@ -3020,6 +3260,38 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
     return run_session_with_stop_reader(session);
 }
 
+// The --prefill-parity mode: the serve path's card check and engine load, then the
+// chunked-vs-sequential parity run over a synthetic (or file-fed) prompt.  Exit 0 on
+// PASS, 1 on FAIL; an operational error dies (exit 2) like the serve path's.
+int run_parity_gpu(const Args& a, const C3Config& cfg) {
+    int devices = 0;
+    const cudaError_t drc = cudaGetDeviceCount(&devices);
+    if (drc != cudaSuccess || devices < 1)
+        die("backend cuda: the parity check needs a visible CUDA device (" +
+            std::string(cudaGetErrorString(drc)) + ")");
+
+    GpuEngine engine(cfg, a.slots, a.ctx);
+    std::string err;
+    const bool loaded = a.pack_path.empty()
+                            ? engine.load(a.model_dir, a.vram_experts_mb, err)
+                            : engine.load_pack(a.pack_path, a.vram_experts_mb, err);
+    if (!loaded) die("the engine start failed: " + err);
+    {
+        char buf[160];
+        std::snprintf(buf, sizeof buf,
+                      "gpu: engine loaded: %.2f GiB device buffers, %.2f GiB pinned host RAM, "
+                      "prefill chunk cap %d",
+                      (double)engine.engine_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                      (double)engine.engine_pinned_bytes() / (1024.0 * 1024.0 * 1024.0),
+                      engine.prefill_chunk_cap());
+        log_line(buf);
+    }
+    bool pass = false;
+    if (!engine.prefill_parity(static_cast<int>(a.prefill_parity), a.parity_tokens_file, pass, err))
+        die("the parity run: " + err);
+    return pass ? 0 : 1;
+}
+
 #endif  // STRATA_CASCADE3_HAS_GPU_ENGINE
 
 // ---- the plan-only mode -------------------------------------------------------
@@ -3141,6 +3413,16 @@ int main(int argc, char** argv) {
             "compiled without it");
 #endif
     }
+
+#if defined(STRATA_CASCADE3_HAS_GPU_ENGINE)
+    // ---- --prefill-parity ----
+
+    if (a.prefill_parity > 0) return run_parity_gpu(a, cfg);
+#else
+    if (a.prefill_parity > 0)
+        die("--prefill-parity needs the GPU engine (cmake -DSTRATA_CASCADE3_CUDA=ON); this "
+            "binary was compiled without it");
+#endif
 
     // ---- --serve ----
 

@@ -354,6 +354,32 @@ struct C3GpuArgmaxPartial {
 // block of the same size).
 inline constexpr int kC3GpuMaxArgmaxBlocks = 512;
 
+// ---- the chunked prefill's shape ----
+
+// prefill_chunk's token ceiling: the largest chunk the scratch is sized for.  The caller
+// asks for its own chunk size (the serve loop's default is 128) and the engine clamps it
+// to this - the scratch is allocated once in init for exactly this many tokens, so a
+// larger ask has nowhere to land.
+inline constexpr int kC3GpuPrefillMaxTokens = 256;
+
+// One chunk token's share of the device scratch, the exact sum of the per-token buffer
+// sizes in init's chunk allocation:
+//   tok 4 + x 10752 + x_norm 10752 + x_bf16 5376 + ip 41216 + conv_out 24576
+//   + dt 256 + decay 256 + y 16384 + vec_bf16 8192 + m_out 10752
+//   + q 16384 + k 1024 + v 1024 + heads 16384
+//   + gate_logits 512 + gate_scores 512 + ids 24 + weights 24
+//   + obuf 64512 + moe_h 44544 + moe_h_bf16 22272 + xg 32256 + perm 24 + perm_inv 24
+//   + shared 10752 = 338788 bytes (d_model 2688, q_dim 4096, kv_dim 256, top_k 6,
+//   moe_intermediate 1856, shared_intermediate 3712; moe_h holds 6*1856 = 11136 floats
+//   a token, the shared expert's 3712 rides inside it).
+inline constexpr size_t kC3GpuPrefillPerTokenScratch = 338788;
+
+// The scratch budget max_chunk_ derives from: the largest chunk whose buffers fit it.
+// 96 MiB / 338,788 B = 297, so the cap above is what binds (the allocation is
+// kC3GpuPrefillMaxTokens * kC3GpuPrefillPerTokenScratch = 86.7 MiB; c3_main.cpp's
+// kGpuScratchBytes reserves for it beside the step scratch and the cuBLAS workspace).
+inline constexpr size_t kC3GpuPrefillScratchBudget = (size_t)96 << 20;
+
 // ---- the kernels this engine adds (definitions in c3_gpu_engine.cu) ----
 
 __global__ void c3_gpu_f32_to_bf16_kernel(const float* src, __nv_bfloat16* dst, int n);
@@ -368,6 +394,49 @@ __global__ void c3_gpu_moe_combine_kernel(const float* obuf, const float* shared
 __global__ void c3_gpu_argmax_partial_kernel(const float* logits, C3GpuArgmaxPartial* partials, int n);
 __global__ void c3_gpu_argmax_final_kernel(const C3GpuArgmaxPartial* partials, int* out, int n_partials);
 
+// ---- the chunked prefill's kernels (definitions in c3_gpu_engine.cu) ----
+
+// Every one keeps its sequential counterpart's math and order per token (see the
+// definitions for what differs and why - only the GEMMs' FP32 reduce order and the SSM
+// chunk kernel's y reduce are tolerance-level vs decode_step).
+__global__ void c3_gpu_embed_gather_kernel(const __nv_bfloat16* __restrict__ embed,
+                                           const int* __restrict__ tokens, float* __restrict__ x,
+                                           int d_model, int n_tokens);
+__global__ void c3_gpu_rmsnorm_batch_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                            float* __restrict__ out, int n, float eps);
+__global__ void c3_gpu_conv_chunk_kernel(const float* __restrict__ conv_weight,
+                                         const float* __restrict__ conv_bias,
+                                         const float* __restrict__ ip, float* __restrict__ conv_out,
+                                         float* __restrict__ conv_state, int n_tokens);
+__global__ void c3_gpu_dt_decay_batch_kernel(const float* __restrict__ ip,
+                                             const float* __restrict__ dt_bias,
+                                             const float* __restrict__ a_log, float* __restrict__ dt_out,
+                                             float* __restrict__ decay, int n_tokens);
+__global__ void c3_gpu_ssm_chunk_kernel(const float* __restrict__ conv_out,
+                                        const float* __restrict__ dt, const float* __restrict__ decay,
+                                        const float* __restrict__ d_skip, float* __restrict__ y,
+                                        float* __restrict__ ssm_state, int n_tokens);
+__global__ void c3_gpu_gated_norm_batch_kernel(const float* __restrict__ ip,
+                                               const float* __restrict__ norm_weight,
+                                               float* __restrict__ y, float eps, int n_tokens);
+__global__ void c3_gpu_kv_append_chunk_kernel(__nv_bfloat16* __restrict__ cache, int slot, int layer,
+                                              int pos, int capacity, const float* __restrict__ k,
+                                              const float* __restrict__ v, int n_tokens);
+__global__ void c3_gpu_attn_prefill_kernel(const __nv_bfloat16* __restrict__ cache,
+                                           const float* __restrict__ q, float* __restrict__ out,
+                                           int capacity, int pos, int slot, int layer, float scale,
+                                           int n_tokens);
+__global__ void c3_gpu_moe_gather_rows_kernel(const __nv_bfloat16* __restrict__ x,
+                                              const int* __restrict__ perm,
+                                              __nv_bfloat16* __restrict__ xg, int cols, int top_k,
+                                              int n_rows);
+__global__ void c3_gpu_moe_combine_batch_kernel(const float* __restrict__ obuf,
+                                                const float* __restrict__ shared_out,
+                                                const float* __restrict__ w,
+                                                const int* __restrict__ perm_inv,
+                                                float* __restrict__ out, int d_model, int top_k,
+                                                int n_tokens);
+
 // ---- the stream-bound dense GEMV helper ----
 
 // Every call rebinds the handle's stream first (the hard rule: no cuBLAS call without an
@@ -381,23 +450,42 @@ struct C3GpuBlas {
                              int cols, cudaStream_t stream) const;
     cublasStatus_t gemv_f32(const float* w, const float* x, float* y, int rows, int cols,
                             cudaStream_t stream) const;
+
+    // The chunked prefill's dense form: y[c x n] = W[c x rows] * X[c x cols] for n tokens
+    // stacked row-major - the same row-major-W mapping gemv_bf16 uses with the token
+    // count in place of the 1.  BF16 x BF16, FP32 accumulate, FP32 y (cublasGemmEx);
+    // the stream rebinds first, like every call here.
+    cublasStatus_t gemm_bf16(const __nv_bfloat16* w, const __nv_bfloat16* x, float* y, int rows,
+                             int cols, int n_tokens, cudaStream_t stream) const;
 };
 
 // ---- the engine ----
 
-// One decode step of the whole 52-block trunk for one slot, on the caller's stream.
+// One decode step - or one chunk of prompt prefill - of the whole 52-block trunk for one
+// slot, on the caller's stream.
 //
 //   decode_step(slot, token, &out_token, stream)
+//   prefill_chunk(slot, tokens, n_tokens, &out_last_token, need_logits, stream)
 //
-// reads the token's embedding row, runs every block (pre-norm RMSNorm -> mixer ->
-// residual add), then the final norm_f, the lm_head GEMV and a greedy argmax, and writes
-// the argmax token id.  The slot's Mamba-2 states and KV planes advance; kv_pos(slot)
-// grows by one per step.  reset_slot(slot, stream) zeroes a slot's states and rewinds
-// its position (a fresh engine has every slot reset already).
+// decode_step reads the token's embedding row, runs every block (pre-norm RMSNorm ->
+// mixer -> residual add), then the final norm_f, the lm_head GEMV and a greedy argmax,
+// and writes the argmax token id.  The slot's Mamba-2 states and KV planes advance;
+// kv_pos(slot) grows by one per step.  reset_slot(slot, stream) zeroes a slot's states
+// and rewinds its position (a fresh engine has every slot reset already).
 //
-// The engine allocates everything in init (device scratch, the state pools, the KV
-// cache, the expert pool, the pinned expert store), so a step allocates nothing.  The
-// weights attach separately (attach_weights) and are the caller's to keep alive.
+// prefill_chunk is the same trunk over a chunk of tokens with the dense projections
+// batched (gemm_bf16, the GEMVs' cublasGemmEx with the token count where the 1 was) and
+// each MoE block's routed experts streamed once for the whole chunk: the chunk's routing
+// ids come back in one readback, the host buckets the tokens by expert gid, and every
+// expert runs all its tokens before the next expert's.  The recurrence kernels keep
+// decode_step's per-token math and causal order, so the states and KV planes a chunk
+// leaves are the ones n_tokens sequential steps would (to the GEMMs' FP32 reduce order).
+// With need_logits the final norm / lm_head / argmax run on the chunk's last token only.
+//
+// The engine allocates everything in init (device scratch for one decode step and for
+// prefill_chunk_max() prefill tokens, the state pools, the KV cache, the expert pool, the
+// pinned expert store), so a step or a chunk allocates nothing.  The weights attach
+// separately (attach_weights) and are the caller's to keep alive.
 class C3GpuEngine {
 public:
     C3GpuEngine() = default;
@@ -464,6 +552,18 @@ public:
     cudaError_t decode_step(int slot, int token, int* out_token, cudaStream_t stream,
                             bool need_logits = true);
 
+    // The chunked prefill: n_tokens tokens (1..prefill_chunk_max()) through the whole
+    // trunk for one slot, in order, on the caller's stream - what n_tokens sequential
+    // decode_step calls compute, with the dense projections batched as GEMMs and each
+    // MoE block's routed experts streamed once for the whole chunk.  The slot's Mamba-2
+    // states and KV planes advance by n_tokens.  With need_logits the final norm, the
+    // lm_head GEMV and the argmax run on the chunk's LAST token only (and the last
+    // token's pre-final-norm residual stream lands in d_x_, where the debug read and a
+    // following decode_step find it); without it they are skipped entirely.  out_last_token
+    // receives the argmax id when need_logits and must be null otherwise.
+    cudaError_t prefill_chunk(int slot, const int* tokens, int n_tokens, int* out_last_token,
+                              bool need_logits, cudaStream_t stream);
+
     // What init allocated (the plan check's numbers).
     size_t vram_bytes_allocated() const { return vram_bytes_; }
     size_t pinned_bytes_allocated() const { return pinned_bytes_; }
@@ -475,6 +575,18 @@ public:
     // as requests warm the cache.  The startup log's "pool = N slots x one expert's
     // bytes" is this, never the (0 at start) resident count beside it.
     int pool_slots() const { return lru_.capacity(); }
+
+    // The largest token count prefill_chunk accepts (init's chunk-scratch sizing).
+    int prefill_chunk_max() const { return max_chunk_; }
+
+    // Debug readbacks for the chunked-vs-sequential parity check only - not part of the
+    // serving path.  Each copies on `stream` and synchronizes so the host bytes are ready.
+    // debug_read_hidden: d_x_'s d_model floats - both entry points leave the last token's
+    // pre-final-norm residual stream there.  debug_read_states: the slot's whole Mamba-2
+    // conv state (n_mamba * kConvStatePerSlot floats) and SSM state (n_mamba *
+    // kSsmStatePerSlot floats); either host pointer may be null to skip that half.
+    cudaError_t debug_read_hidden(int slot, float* host, cudaStream_t stream);
+    cudaError_t debug_read_states(int slot, float* conv_host, float* ssm_host, cudaStream_t stream);
 
     // The step counters (C3GpuPerfStats) and their reset: a serving request clears them
     // at its prefill and reads them at its DONE, so the perf line reports the one
@@ -554,6 +666,38 @@ private:
     uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
     uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_]
     int* h_stage_ = nullptr;             // pinned [top_k + 1]
+
+    // The chunked prefill's scratch (max_chunk_ tokens), allocated in init.  The chunk
+    // runs block-major, so one block kind's buffers are dead by the next block's turn;
+    // every buffer here is per-chunk scratch, never the decode step's.
+    int max_chunk_ = 0;                                  // init's derived cap (<= 256)
+    int* d_tok_chunk_ = nullptr;                         // [max_chunk_] the token ids
+    float* d_x_chunk_ = nullptr;                         // [max_chunk_ * d_model] the residual stream
+    float* d_x_norm_chunk_ = nullptr;                    // [max_chunk_ * d_model]
+    __nv_bfloat16* d_x_bf16_chunk_ = nullptr;            // [max_chunk_ * d_model]
+    float* d_ip_chunk_ = nullptr;                        // [max_chunk_ * kInProjRows]
+    float* d_conv_out_chunk_ = nullptr;                  // [max_chunk_ * kXBC]
+    float* d_dt_chunk_ = nullptr;                        // [max_chunk_ * kDt]
+    float* d_decay_chunk_ = nullptr;                     // [max_chunk_ * kDt]
+    float* d_y_chunk_ = nullptr;                         // [max_chunk_ * kDInner]
+    __nv_bfloat16* d_vec_bf16_chunk_ = nullptr;          // [max_chunk_ * kQDim]
+    float* d_m_out_chunk_ = nullptr;                     // [max_chunk_ * d_model]
+    float* d_attn_q_chunk_ = nullptr;                    // [max_chunk_ * kQDim]
+    float* d_attn_k_chunk_ = nullptr;                    // [max_chunk_ * kKVDim]
+    float* d_attn_v_chunk_ = nullptr;                    // [max_chunk_ * kKVDim]
+    float* d_attn_heads_chunk_ = nullptr;                // [max_chunk_ * kQDim]
+    float* d_gate_logits_chunk_ = nullptr;               // [max_chunk_ * n_experts]
+    float* d_gate_scores_chunk_ = nullptr;               // [max_chunk_ * n_experts]
+    int* d_expert_ids_chunk_ = nullptr;                  // [max_chunk_ * top_k]
+    float* d_expert_weights_chunk_ = nullptr;            // [max_chunk_ * top_k]
+    float* d_moe_obuf_chunk_ = nullptr;                  // [max_chunk_ * top_k * d_model], perm-ordered
+    float* d_moe_h_chunk_ = nullptr;                     // [max_chunk_ * top_k * kMoeIntermediate]
+    __nv_bfloat16* d_moe_h_bf16_chunk_ = nullptr;        // [max_chunk_ * top_k * kMoeIntermediate]
+    __nv_bfloat16* d_moe_xg_chunk_ = nullptr;            // [max_chunk_ * top_k * d_model], perm-ordered
+    int* d_moe_perm_chunk_ = nullptr;                    // [max_chunk_ * top_k]
+    int* d_moe_perm_inv_chunk_ = nullptr;                // [max_chunk_ * top_k]
+    float* d_moe_shared_chunk_ = nullptr;                // [max_chunk_ * d_model]
+    int* h_stage_chunk_ = nullptr;  // pinned [max_chunk_ * (1 + 3 * top_k)]: tokens, ids, perm, perm_inv
 };
 
 #endif  // __CUDACC__

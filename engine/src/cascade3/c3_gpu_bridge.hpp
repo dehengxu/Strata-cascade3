@@ -163,4 +163,27 @@ int c3_gpu_bridge_decode_step(C3GpuBridge engine, int slot, int token, int* out_
 int c3_gpu_bridge_decode_step_ex(C3GpuBridge engine, int slot, int token, int* out_token,
                                  void* stream, bool need_logits);
 
+// The chunked prefill: n_tokens tokens (1..c3_gpu_bridge_prefill_chunk_max) through the
+// whole trunk for one slot, in order, on `stream` - what n_tokens sequential decode_step
+// calls compute, with the dense projections batched as GEMMs and each MoE block's routed
+// experts streamed once for the chunk.  With need_logits the final norm / lm_head / argmax
+// run on the chunk's last token and *out_last_token takes the argmax id; without, they are
+// skipped and *out_last_token is untouched.  C3GpuEngine::prefill_chunk.
+int c3_gpu_bridge_prefill_chunk(C3GpuBridge engine, int slot, const int* tokens, int n_tokens,
+                                int* out_last_token, void* stream, bool need_logits);
+
+// The largest token count the chunked prefill accepts (init's chunk-scratch sizing).
+int c3_gpu_bridge_prefill_chunk_max(C3GpuBridge engine);
+
+// Debug readbacks for the chunked-vs-sequential parity check only - not part of the
+// serving path.  Both copy on `stream` and synchronize, so the host bytes are ready when
+// they return.  debug_read_hidden: d_x_'s d_model floats - both entry points leave the
+// last token's pre-final-norm residual stream there.  debug_read_states: the slot's whole
+// Mamba-2 conv state (n_mamba * kConvStatePerSlot floats) and SSM state (n_mamba *
+// kSsmStatePerSlot floats); either host pointer may be null to skip that half.  The host
+// buffers are the caller's.
+int c3_gpu_bridge_debug_read_hidden(C3GpuBridge engine, int slot, float* host, void* stream);
+int c3_gpu_bridge_debug_read_states(C3GpuBridge engine, int slot, float* conv_host,
+                                    float* ssm_host, void* stream);
+
 }  // namespace strata::cascade3::gpu::bridge

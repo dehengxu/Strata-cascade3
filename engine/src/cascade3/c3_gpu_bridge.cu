@@ -154,4 +154,28 @@ int c3_gpu_bridge_decode_step_ex(C3GpuBridge engine, int slot, int token, int* o
         slot, token, out_token, static_cast<cudaStream_t>(stream), need_logits));
 }
 
+int c3_gpu_bridge_prefill_chunk(C3GpuBridge engine, int slot, const int* tokens, int n_tokens,
+                                int* out_last_token, void* stream, bool need_logits) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(impl(engine).prefill_chunk(
+        slot, tokens, n_tokens, out_last_token, need_logits, static_cast<cudaStream_t>(stream)));
+}
+
+int c3_gpu_bridge_prefill_chunk_max(C3GpuBridge engine) {
+    return engine == nullptr ? 0 : impl(engine).prefill_chunk_max();
+}
+
+int c3_gpu_bridge_debug_read_hidden(C3GpuBridge engine, int slot, float* host, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(
+        impl(engine).debug_read_hidden(slot, host, static_cast<cudaStream_t>(stream)));
+}
+
+int c3_gpu_bridge_debug_read_states(C3GpuBridge engine, int slot, float* conv_host,
+                                    float* ssm_host, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(impl(engine).debug_read_states(
+        slot, conv_host, ssm_host, static_cast<cudaStream_t>(stream)));
+}
+
 }  // namespace strata::cascade3::gpu::bridge
