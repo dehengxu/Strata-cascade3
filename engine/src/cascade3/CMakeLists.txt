@@ -53,6 +53,16 @@ endif()
 add_executable(c3_config_test c3_config_test.cpp)
 target_include_directories(c3_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The shared host sampler's CPU test (gpu/c3_gpu_sampling.hpp): no GPU, no toolkit.  It is
+# registered here, not in gpu/ (which only folds in under STRATA_CASCADE3_CUDA), so the
+# plain CPU-only build runs it beside the other ctest targets - and the CUDA build runs it
+# through the same registration.
+add_executable(c3_gpu_sampling_test gpu/c3_gpu_sampling_test.cpp)
+target_include_directories(c3_gpu_sampling_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(c3_gpu_sampling_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 # The six merged subdirs, in merge order.  No target name collides: each subdir's test target is unique
 # (c3_mamba2_ref_test, c3_attn_ref_test, c3_moe_ref_test, c3_weights_spec_test, c3_memory_plan_test,
 # c3_forward_test), and the optional CUDA side of mamba2/, attn/ and moe/ adds c3_<name>_cuda only when CUDA is
@@ -134,6 +144,7 @@ endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME c3_config_test COMMAND c3_config_test)
+  add_test(NAME c3_gpu_sampling_test COMMAND c3_gpu_sampling_test)
   add_test(NAME c3_e2e_test COMMAND c3_e2e_test)
   add_test(NAME c3_prefix_cache_test COMMAND c3_prefix_cache_test)
 endif()
