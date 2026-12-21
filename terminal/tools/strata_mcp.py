@@ -691,6 +691,9 @@ class Strata:
         if self.nemochonk_visible():                    # Mistral 5 NemoChonk-Nano-95B-A7B (setup.py NEMOCHONK_FAMILIES): its own engine program (strata-nemochonk); unreleased until data/nemochonk-sources.json says so
             for f, d in (getattr(s, "NEMOCHONK_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "nemochonk": True}
+        if self.cascade3_visible():                     # NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (setup.py CASCADE3_FAMILIES): its own engine program (strata-cascade3)
+            for f, d in (getattr(s, "CASCADE3_FAMILIES", None) or {}).items():
+                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": False, "own_path": True, "cascade3": True}
         if self.qwen4_visible():                        # Qwen Qwen4-35B-A3B (setup.py QWEN4_FAMILIES): the engine of the shape q4_lite (strata-q4-lite); unreleased until data/qwen4-sources.json says so
             for f, d in (getattr(s, "QWEN4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "qwen4": True}
@@ -704,6 +707,14 @@ class Strata:
             if os.environ.get(qwen4_family.SHOW_ENV) == "1" or qwen4_family.released() or qwen4_family.sources():
                 return True
             return bool(qwen4_family.local_files(self.data_dir() / "models" / qwen4_family.FAMILY))
+        except Exception:                               # noqa: BLE001 - the list never fails on this
+            return False
+
+    def cascade3_visible(self) -> bool:
+        """Is Nemotron-Labs-Cascade-3-30B-A3B in the model list (data/cascade3-sources.json released=true or STRATA_CASCADE3_SHOW=1)."""
+        try:
+            from strata_control import cascade3_family
+            return cascade3_family.is_released()
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
@@ -766,7 +777,7 @@ class Strata:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4-Flash, Inkling-2-Mini): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "CASCADE3_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 names.extend(n for n in fam.get("models", {}) if n not in names)
         return names
@@ -918,6 +929,18 @@ class Strata:
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else None,
                 "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
                 "shipped": nemochonk_family.engine_offered(backend, self.nemochonk_feed()), "backend_words": nemochonk_family.not_offered_words(backend, self.nemochonk_feed())}
+
+    def cascade3_size(self, family, model) -> dict | None:
+        """One build of Nemotron-Labs-Cascade-3-30B-A3B as a model-table row."""
+        d = (getattr(self.setup_module(), "CASCADE3_FAMILIES", None) or {}).get(family)
+        if not d or model not in d["models"]:
+            return None
+        from strata_control import cascade3_family, cascade3_fit
+        size_gb = round(cascade3_family.FILES[cascade3_family.PACK_FILE][0] / 1e9, 1)
+        return {"about": d["models"][model]["about"], "download_gb": size_gb,
+                "ram_gb": cascade3_fit.MIN_RAM_GIB, "arena_gb": round(cascade3_fit.PINNED_EXPERTS_GIB, 1),
+                "vision": False, "engine": None, "families": (family,),
+                "context_fit": None, "cascade3": True, "footprint_gb": size_gb}
 
     def nemochonk_size(self, family, model) -> dict | None:
         """One build of NemoChonk-Nano-95B-A7B as a model-table row: the download is the pack, the Vision shard and the DMTP5 shard (both on by default) and the tokenizer folder; the footprint is the pack."""
@@ -1242,6 +1265,8 @@ class Strata:
             return self.ling32_size(family, model)
         if not d and family in (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}):
             return self.nemochonk_size(family, model)
+        if not d and family in (getattr(self.setup_module(), "CASCADE3_FAMILIES", None) or {}):
+            return self.cascade3_size(family, model)
         if not d and family in (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}):
             return self.qwen4_size(family, model)
         if not d or model not in d["models"]:
@@ -1268,6 +1293,7 @@ class Strata:
                or (getattr(self.setup_module(), "INKLING_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "LING32_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}).get(family)
+               or (getattr(self.setup_module(), "CASCADE3_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family))
         if own:
             out = list(own["models"])
@@ -2275,6 +2301,22 @@ class Strata:
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
+        if self.cascade3_visible():                     # NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (Q4G32 .c3q pack, strata-cascade3 CUDA 13 engine)
+            for f, fd in (getattr(S, "CASCADE3_FAMILIES", None) or {}).items():
+                sizes = []
+                for m in self.sizes_of(models, f):
+                    d = self.cascade3_size(f, m)
+                    if not d:
+                        continue
+                    tag = (fd.get("tag", "") + m).lower()
+                    sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
+                                  "experimental": False, "images": False,
+                                  "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
+                                  "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
+                                  "on_this_pc": "fits", **self.installed_row(have, f, m, tag), "gpu_options": None})
+                if sizes:
+                    out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
+                                "images": False, "sizes": sizes})
         if self.nemochonk_visible():                    # Mistral 5 NemoChonk-Nano-95B-A7B on a Mac: one memory pool (strata_control/nemochonk_fit.py), the Metal engine
             usable = self.engine_gpus(hw) or ([{"vendor": "apple", "unified_gb": ram, "usable": True, "arch": "apple-gpu"}] if ram else [])
             for f, fd in (getattr(S, "NEMOCHONK_FAMILIES", None) or {}).items():
