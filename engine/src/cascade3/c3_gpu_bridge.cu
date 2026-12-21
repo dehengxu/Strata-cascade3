@@ -123,7 +123,14 @@ int c3_gpu_bridge_decode_step(C3GpuBridge engine, int slot, int token, int* out_
                               void* stream) {
     if (engine == nullptr) return cudaErrorInvalidValue;
     return static_cast<int>(
-        impl(engine).decode_step(slot, token, out_token, static_cast<cudaStream_t>(stream)));
+        impl(engine).decode_step(slot, token, out_token, static_cast<cudaStream_t>(stream), true));
+}
+
+int c3_gpu_bridge_decode_step_ex(C3GpuBridge engine, int slot, int token, int* out_token,
+                                 void* stream, bool need_logits) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(impl(engine).decode_step(
+        slot, token, out_token, static_cast<cudaStream_t>(stream), need_logits));
 }
 
 }  // namespace strata::cascade3::gpu::bridge

@@ -144,5 +144,7 @@ int c3_gpu_bridge_reset_slot(C3GpuBridge engine, int slot, void* stream);
 // states and KV planes advance; reset_slot rewinds a request's slot before its first call.
 int c3_gpu_bridge_decode_step(C3GpuBridge engine, int slot, int token, int* out_token,
                               void* stream);
+int c3_gpu_bridge_decode_step_ex(C3GpuBridge engine, int slot, int token, int* out_token,
+                                 void* stream, bool need_logits);
 
 }  // namespace strata::cascade3::gpu::bridge

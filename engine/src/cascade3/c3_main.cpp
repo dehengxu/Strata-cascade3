@@ -1899,8 +1899,11 @@ public:
                 return false;
             }
             int tok = 0;
-            for (const int tok_in : req.prompt)
-                if (!decode_tok_(cur_slot_, tok_in, tok, err)) return false;
+            const size_t n_prompt = req.prompt.size();
+            for (size_t i = 0; i < n_prompt; ++i) {
+                const bool need_logits = (i + 1 == n_prompt);
+                if (!decode_tok_(cur_slot_, req.prompt[i], tok, err, need_logits)) return false;
+            }
             next_id = tok;
             return true;
         }
@@ -2483,7 +2486,7 @@ private:
         return true;
     }
 
-    bool decode_tok_(int slot, int token, int& out, std::string& err) {
+    bool decode_tok_(int slot, int token, int& out, std::string& err, bool need_logits = true) {
         if (token < 0 || static_cast<long long>(token) >= static_cast<long long>(cfg_.vocab_size)) {
             err = "token_out_of_range";
             return false;
@@ -2492,7 +2495,8 @@ private:
             err = "gpu decode_step: the slot's KV planes are full";
             return false;
         }
-        const int rc = gpu::bridge::c3_gpu_bridge_decode_step(eng_, slot, token, &out, stream_);
+        const int rc = gpu::bridge::c3_gpu_bridge_decode_step_ex(eng_, slot, token, &out, stream_,
+                                                                 need_logits);
         if (rc != 0) {
             err = std::string("gpu decode_step: ") + cudaGetErrorString(static_cast<cudaError_t>(rc));
             if (pool_slots() == 0)
