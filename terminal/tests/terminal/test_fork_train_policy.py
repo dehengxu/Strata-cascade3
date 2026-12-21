@@ -180,7 +180,7 @@ class PolicyFile(PolicyCase):
         self.assertEqual((tp.name(), tp.title()), ("wolf", "Wolf"))
         self.assertEqual(tp.families(), (INKLING, NEMOCHONK))
         self.assertEqual(tp.recommend_order(), (INKLING, NEMOCHONK))
-        self.assertEqual(tp.offer_words(), "Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)")
+        self.assertEqual(tp.offer_words(), "Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)")
         policy = tp.load()
         self.assertEqual(policy["start_excluded"], "refuse")
         self.assertEqual(policy["network"]["mode"], "enforce")
@@ -389,7 +389,7 @@ class Names(PolicyCase):
                 self.assertNotIn(other, text.replace("The model family qwen", ""))
         for key in ("REFUSED", "ROW", "ROW_FILES", "NOT_OFFERED", "OWN_FILES", "OWN_FILES_NOSIZE", "SERVER", "LEFT_AS_IS"):
             self.assertIn("Wolf", words[key], key)
-        self.assertIn("Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)", tp.not_offered())
+        self.assertIn("Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)", tp.not_offered())
 
     def test_the_words_take_the_same_blanks_as_upstreams(self):
         from strata_control import retired
@@ -813,7 +813,7 @@ class Addresses(PolicyCase):
         self.assertIsInstance(err, OSError)                                    # what every caller of an opener already treats as a failed download
         self.assertEqual((err.url, err.why, err.train), (url, ("repo", "qwen/qwen3.8-flash-next"), "wolf"))
         self.assertEqual(str(err), "Not downloaded: the model repository qwen/qwen3.8-flash-next is not part of the Wolf release of Strata, which fetches only "
-                                   "Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI).")
+                                   "Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA).")
         self.assertEqual(netpolicy.kind(err), "other")                          # not retried, not remembered as a host that is down
         self.assertEqual(self.tp.net_log(), [])
         self.use({**wolf(), "network": {**wolf()["network"], "mode": "log"}})
@@ -1037,7 +1037,7 @@ class Hooks(PolicyCase):
         self.assertTrue(r.title(None, self.tmp / f"strata-{r.TAG}-ud-q8_k_xl.json").startswith("DeepSeek-V4.1-Flash"))
         said = r.refusal(RunConfigs.REFUSED[0][1], r.title(RunConfigs.REFUSED[0][1], qwen))
         self.assertTrue(said.startswith("qwen3.8-flash-next-q2_0 is not a model of this Strata. This is the Wolf release, which runs only Inkling-2-Mini (Thinking Machines) "
-                                        "and NemoChonk-Nano-95B-A7B (Mistral AI), so it was not started."), said)
+                                        "NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA), so it was not started."), said)
         self.assertNotIn("DeepSeek", said)
         self.assertEqual(r.NOT_OFFERED, self.tp.sentences()["NOT_OFFERED"])
         self.assertEqual(r.server_line("train-engine"), "[strata] this config runs a model that the Wolf release of Strata does not run (its engine program is not one of "
@@ -1323,7 +1323,7 @@ class Hooks(PolicyCase):
             with self.assertRaises(SystemExit) as end:
                 ns["main"]()
         self.assertEqual((end.exception.code, reached), (2, []))
-        self.assertIn("is not part of the Wolf release of Strata. It offers only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI).", said.getvalue())
+        self.assertIn("is not part of the Wolf release of Strata. It offers only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA).", said.getvalue())
         self.assertEqual(self.tp.names_left_out(said.getvalue()), [])
 
     #: the option names of the stand-in's parser. Upstream's _main(), which main() calls, builds the parser, so its option names are words of its code: the
@@ -2128,7 +2128,7 @@ class BakedCopy(unittest.TestCase):
         self.assertEqual(baked["hy4_names"], [])                                 # `strata launch --model Q4_K_M` gets the catalog's answer, not advice to fetch a Hy4-Flash build
         self.assertEqual(self.words.names_left_out(baked["instructions"]), [])
         self.assertTrue(baked["instructions"].startswith("This is the Wolf release of Strata. It runs these AI models locally on this computer's GPU and RAM, and no others: "
-                                                         "Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI). "), baked["instructions"])
+                                                         "Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA). "), baked["instructions"])
         self.assertIn("Call strata_status first.", baked["instructions"])
         self.assertNotRegex(baked["instructions"], r"\d GB")                     # (upstream's download size is another model's)
         self.assertEqual(sorted(baked["pruned"]["strata_setup_for_mcp"]), ["FAMILIES", "HY4_FAMILIES", "LING32_FAMILIES", "OWN_PATH_FAMILIES", "QWEN4_FAMILIES"])
@@ -2184,7 +2184,7 @@ class BakedCopy(unittest.TestCase):
         self.assertGreaterEqual(len(self.REFUSED), 30)
         for run in runs[:len(self.REFUSED)]:
             self.assertEqual((run["code"], run["reached"]), (2, []), run)       # exit code 2, and upstream's main() was never entered: no download, no engine, no config
-            self.assertIn("is not part of the Wolf release of Strata. It offers only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI).", run["said"])
+            self.assertIn("is not part of the Wolf release of Strata. It offers only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA).", run["said"])
             self.assertEqual(len(run["said"].splitlines()), 1, run)
         for run in runs[len(self.REFUSED):]:
             self.assertEqual((run["code"], len(run["reached"]), run["said"]), (0, 1, ""), run)
@@ -2234,7 +2234,7 @@ class BakedCopy(unittest.TestCase):
             self.assertEqual(calls[name]["code"], "exit 1", name)
             self.assertIn("--family inkling-2-mini", calls[name]["said"])
             self.assertIn("Setup stopped.", calls[name]["said"])
-            self.assertIn("offers only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)", calls[name]["said"])
+            self.assertIn("offers only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)", calls[name]["said"])
         self.assertEqual(calls["mac_control_setup qwen"]["code"], "exit 2")
         self.assertIn("The model family qwen is not part of the Wolf release", calls["mac_control_setup qwen"]["said"])
         self.assertEqual(calls["mac_control_setup --check"], {**calls["mac_control_setup --check"], "code": "upstream's own", "said": ""})
@@ -2469,7 +2469,7 @@ class BakedCopy(unittest.TestCase):
             self.assertTrue(fetch[url].startswith("refused: Not downloaded: "), (url, fetch[url]))
         for opener in ("netpolicy.urlopen", "transfer._opener"):
             self.assertEqual(fetch[opener], "refused: Not downloaded: the model repository tencent/hy4-flash is not part of the Wolf release of Strata, which fetches only "
-                                            "Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI).")
+                                            "Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA).")
 
     def test_5_inklings_drafter_is_fetched_and_asked_for_and_the_policy_file_alone_turns_it_off(self):
         on = self.result(DRAFTER)                        # Wolf's policy file as the bake step copies it: setup fetches the file, `strata drafting` reports it missing
@@ -2563,7 +2563,7 @@ class BakedCopy(unittest.TestCase):
             self.assertTrue(answer.get("isError"), answer)
             self.assertNotIn("started", answer["content"][0]["text"].replace("was not started", ""), call)
         for call in (3, 4):
-            self.assertIn("is not a model of this Strata. This is the Wolf release, which runs only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)",
+            self.assertIn("is not a model of this Strata. This is the Wolf release, which runs only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)",
                           answers[call]["result"]["content"][0]["text"])
         self.assertIn("is not a model of this Strata. This is the Wolf release", answers[5]["result"]["content"][0]["text"])       # nothing of the train's is installed
 
@@ -2624,7 +2624,7 @@ class BakedCopy(unittest.TestCase):
                 done = self.child(strata, "drafting", command, "--family", family)
                 self.assertEqual((done.returncode, done.stdout), (2, ""), (family, command, done.stderr[-1500:]))
                 self.assertEqual(done.stderr.strip(), "strata: The drafter of that model is not part of the Wolf release of Strata. It offers only Inkling-2-Mini (Thinking Machines) "
-                                                      "and NemoChonk-Nano-95B-A7B (Mistral AI).", (family, command))
+                                                      "NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA).", (family, command))
 
     def test_7_one_familys_commands_stop_with_the_trains_sentence(self):
         strata = str(self.copy / "strata.py")

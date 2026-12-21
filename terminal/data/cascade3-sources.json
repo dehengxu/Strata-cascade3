@@ -1,6 +1,6 @@
 {
- "note": "Download sources for Nemotron-Labs-Cascade-3-30B-A3B Q4G32 Strata pack (cascade3-q4g32-bf16trunk.c3q and tokenizer/config files). Keep released=false until the Hugging Face repository is public and the strata-cascade3 engine package is published in the feed. Size and SHA-256 of the pack are pinned in strata_control/cascade3_family.py.",
- "released": false,
+ "note": "Download sources for Nemotron-Labs-Cascade-3-30B-A3B Q4G32 Strata pack (cascade3-q4g32-bf16trunk.c3q and tokenizer/config files). The Hugging Face repository is public and verified live; size and SHA-256 of the pack are pinned in strata_control/cascade3_family.py.",
+ "released": true,
  "sources": [
   {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/kingdonb/Nemotron-Labs-Cascade-3-30B-A3B-Q4G32-Strata/resolve/main"}
  ]

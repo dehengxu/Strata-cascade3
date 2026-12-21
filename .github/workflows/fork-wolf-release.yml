@@ -267,9 +267,32 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 30 || 1 }}
 
+  cascade3:
+    name: Engine / cascade3 (linux-x86_64 CUDA 13)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build and verify strata-cascade3 inside CUDA 13 container
+        run: |
+          commit=$(git rev-parse --short 'HEAD^{commit}')
+          mkdir -p "$RUNNER_TEMP/c3/src" "$RUNNER_TEMP/c3/out"
+          git archive --format=tar HEAD engine tools/packaging terminal/strata_control tools/fork | tar -x -C "$RUNNER_TEMP/c3/src"
+          docker run --rm -e COMMIT="$commit" -v "$RUNNER_TEMP/c3:/w" \
+            docker.io/nvidia/cuda:13.0.2-devel-ubuntu24.04 sh /w/src/tools/fork/cascade3_release.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 'wolf-cascade3-linux-x86_64' || 'wolf-rehearsal-cascade3-linux-x86_64' }}
+          path: ${{ runner.temp }}/c3/out
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 30 || 1 }}
+
   publish:
     name: Sign and publish
-    needs: [plan, tests, control]
+    needs: [plan, tests, control, cascade3]
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -290,6 +313,11 @@ jobs:
           pattern: wolf-control-*
           merge-multiple: true
           path: ${{ runner.temp }}/build
+      - name: The Cascade-3 engine package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: wolf-cascade3-linux-x86_64
+          path: ${{ runner.temp }}/cascade3-pkg
       # A public download: no token is sent to upstream's repository.
       - name: Upstream's signed feed for the base release
         env:
@@ -359,11 +387,17 @@ jobs:
           print("signing key", key_id)
           PY
       # Control and the train's shape engines, channel wolf, no expiry. No --engine, no --drafters, no --models.
-      - name: Sign the feed
+      - name: Sign and pack Cascade-3 engine, then sign the feed
         env:
           KEY: ${{ runner.temp }}/wolf-key/feed-key.json
           N: ${{ needs.plan.outputs.n }}
         run: |
+          c3_dir=$(find "$RUNNER_TEMP/cascade3-pkg" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          chmod +x "$c3_dir/strata-cascade3"
+          python tools/packaging/feed_tool.py sign-package "$c3_dir" --key "$KEY"
+          python tools/packaging/feed_tool.py pack-engine "$c3_dir" --out "$RUNNER_TEMP/carry/shapes" \
+            --format tar.gz --url-prefix="" --prefix strata-cascade3
+          cp "$RUNNER_TEMP"/carry/shapes/strata-cascade3-*.tar.gz "$RUNNER_TEMP/release/"
           sequence=$(python tools/fork/fork_release.py sequence --train wolf --upstream-feed "$RUNNER_TEMP/up/strata-feed.json" -n "$N")
           python tools/packaging/feed_tool.py build-feed --out "$RUNNER_TEMP/release" --key "$KEY" --channel wolf --sequence "$sequence" \
             --shapes "$RUNNER_TEMP/carry/shapes" --control "$RUNNER_TEMP/build/control" --no-dsv41-carry
@@ -501,12 +535,12 @@ jobs:
               exit 1 ;;
           esac
           if [ "$draft" = true ]; then
-            gh release upload "$TAG" --clobber strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
+            gh release upload "$TAG" --clobber strata-control-*.tar.gz strata-cascade3-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
             gh release edit "$TAG" --draft=false --latest=false --notes-file "$RUNNER_TEMP/notes.md"
           else
             echo "::warning::The release $TAG was published before this run. Its files are the record: they are taken from it, checked again and put on the rolling release. What this run built is not published."
-            rm -f strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
-            gh release download "$TAG" --dir . --pattern 'strata-control-*.tar.gz' --pattern install-manifest.txt --pattern install.sh --pattern install.ps1 --pattern strata-feed.json --pattern strata-feed.json.sig
+            rm -f strata-control-*.tar.gz strata-cascade3-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig
+            gh release download "$TAG" --dir . --pattern 'strata-control-*.tar.gz' --pattern 'strata-cascade3-*.tar.gz' --pattern install-manifest.txt --pattern install.sh --pattern install.ps1 --pattern strata-feed.json --pattern strata-feed.json.sig
             gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
           fi
       # The same two checks as before the notes, on the folder as it is now. After a first run these are the files that
@@ -539,7 +573,7 @@ jobs:
         run: |
           commit=$(git rev-parse 'HEAD^{commit}')
           cd "$RUNNER_TEMP/release"
-          for file in strata-control-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig; do
+          for file in strata-control-*.tar.gz strata-cascade3-*.tar.gz install-manifest.txt install.sh install.ps1 strata-feed.json strata-feed.json.sig; do
             for try in 1 2 3; do
               if gh release upload "$ROLLING" "$file" --clobber; then
                 break
@@ -554,7 +588,7 @@ jobs:
           gh release view "$ROLLING" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/rolling-assets.txt"
           while IFS= read -r name; do
             case "$name" in
-              strata-control-*) [ -f "$name" ] || gh release delete-asset "$ROLLING" "$name" --yes ;;
+              strata-control-*|strata-cascade3-*) [ -f "$name" ] || gh release delete-asset "$ROLLING" "$name" --yes ;;
             esac
           done < "$RUNNER_TEMP/rolling-assets.txt"
           gh release edit "$ROLLING" --latest=false --title "Strata Wolf (rolling): $TAG" --notes-file "$RUNNER_TEMP/notes.md"

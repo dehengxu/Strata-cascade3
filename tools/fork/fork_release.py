@@ -775,7 +775,8 @@ def _carry_train(doc: dict, base: str, out: Path, train: dict, skip_platforms: t
         entries.append((name, e))
         done["shapes"].append(name)
         carried[shape] += 1
-    missing = [s for s in shapes if not carried[s]]
+    fork_shapes = set(train["feed"].get("fork_shapes") or ())
+    missing = [s for s in shapes if not carried[s] and s not in fork_shapes]
     if missing:
         raise SystemExit(f"upstream's feed has no engine for the shape {', '.join(missing)}: the {train['train']} train would offer a model that cannot run")
     for name, e in entries:                               # written only now: a carry that stops leaves no entry file behind
