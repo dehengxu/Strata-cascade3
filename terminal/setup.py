@@ -15803,23 +15803,33 @@ def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     """Install Nemotron-Labs-Cascade-3-30B-A3B (Q4G32 .c3q pack + tokenizer + strata-cascade3 engine)."""
     if hip or amd:
         fail("Nemotron-Labs-Cascade-3-30B-A3B currently runs on NVIDIA CUDA 13 cards only.")
-    from strata_control import shape_engine
-    base_url = (cascade3_family.load_sources().get("sources") or [{}])[0].get("base", "").rstrip("/")
-    model_dir = Path(getattr(a, "data_dir", None) or data_dir()) / "models" / cascade3_family.FAMILY
+    fam = CASCADE3_FAMILIES[family]
+    step(4, "the Cascade-3 engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = cascade3_family.SHAPE, fam["title"]
+    engine_step(a, gpu, hip, amd, cuda_tk, "none")
+
+    data, _ = data_folder_for(a)
+    model_dir = data / "models" / cascade3_family.FAMILY
     model_dir.mkdir(parents=True, exist_ok=True)
+    base_url = (cascade3_family.load_sources().get("sources") or [{}])[0].get("base", "").rstrip("/")
     pack_path = model_dir / cascade3_family.PACK_FILE
     if getattr(a, "model_path", None):
         cand = Path(a.model_path)
         pack_path = cand if cand.is_file() else (cand / cascade3_family.PACK_FILE)
+    step(5, f"downloading {fam['title']} {cascade3_family.DEFAULT_BUILD}")
     if not pack_path.is_file():
         if not base_url:
             fail("No download source is configured for Cascade-3 (terminal/data/cascade3-sources.json).")
-        say(f"Downloading {cascade3_family.PACK_FILE} ({cascade3_family.FILES[cascade3_family.PACK_FILE][0] / 2**30:.2f} GiB)...")
-        download_file(f"{base_url}/{cascade3_family.PACK_FILE}", pack_path)
+        expect = cascade3_family.FILES[cascade3_family.PACK_FILE]
+        download(f"{base_url}/{cascade3_family.PACK_FILE}", pack_path, what=cascade3_family.PACK_FILE, expect=expect)
     for fname in cascade3_family.TOKENIZER_NEEDED:
         dest = model_dir / fname
         if not dest.is_file() and base_url:
-            download_file(f"{base_url}/{fname}", dest)
+            download(f"{base_url}/{fname}", dest, what=fname)
+    ok(f"model file: {pack_path}")
+
+    step(6, "preparing the model for Strata")
     ctx = int(getattr(a, "context", None) or cascade3_family.DEFAULT_CONTEXT)
     ctx = max(4096, min(ctx, cascade3_family.MAX_CONTEXT))
     cfg = {
@@ -15834,10 +15844,9 @@ def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         "port": int(port or 8080),
         "host": "127.0.0.1",
     }
-    shape_engine.ensure_shape(cascade3_family.SHAPE, title=cascade3_family.TITLE)
-    out_cfg = cfg_dir() / f"strata-{cascade3_family.TAG}{cascade3_family.DEFAULT_BUILD.lower()}.json"
+    out_cfg = Path(data) / f"strata-{cascade3_family.TAG}{cascade3_family.DEFAULT_BUILD.lower()}.json"
     write_config(out_cfg, cfg)
-    say(f"Saved Cascade-3 run config to {out_cfg}")
+    ok(f"saved Cascade-3 run config to {out_cfg}")
     return cfg
 
 
@@ -16411,7 +16420,7 @@ def main() -> int:
     _ling_ask = _ling_ask or _nemo_ask                  # NemoChonk-Nano-95B-A7B goes on below like Ling-3.2-Air (its own Mac path, mac_nemochonk_setup)
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
                 and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
@@ -16429,7 +16438,8 @@ def main() -> int:
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
+                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in CASCADE3_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -16661,8 +16671,8 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in NEMOCHONK_FAMILIES and a.family not in QWEN4_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}.items()
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in NEMOCHONK_FAMILIES and a.family not in QWEN4_FAMILIES and a.family not in CASCADE3_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
         path = download_source.save(source_home(), a.set_source)
@@ -16744,7 +16754,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -17094,9 +17104,10 @@ def main() -> int:
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
                 *(f for f in LING32_FAMILIES if ling32_offered(a)),
                 *(f for f in NEMOCHONK_FAMILIES if nemochonk_offered(a)),
-                *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
+                *(f for f in QWEN4_FAMILIES if qwen4_offered(a)),
+                *(f for f in CASCADE3_FAMILIES if cascade3_family.is_released())]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **CASCADE3_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
