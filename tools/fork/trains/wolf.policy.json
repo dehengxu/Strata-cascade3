@@ -31,9 +31,21 @@
     "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
     "mistralai/NemoChonk-Nano-95B-A7B-Preview"
    ]
+  },
+  {
+   "id": "cascade-3",
+   "title": "Nemotron-Labs-Cascade-3-30B-A3B",
+   "maker": "NVIDIA",
+   "shape": "cascade3",
+   "arch": ["nemotron_h_moe"],
+   "programs": ["strata-cascade3"],
+   "repos": [
+    "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "kingdonb/Nemotron-Labs-Cascade-3-30B-A3B-Q4G32-Strata"
+   ]
   }
  ],
- "recommend": ["inkling-2-mini", "nemochonk"],
+ "recommend": ["inkling-2-mini", "nemochonk", "cascade-3"],
  "excluded": ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "qwen36", "ornith", "qwen4-35b-a3b", "hy4-flash", "ling-3.2-air", "deepseek41", "qwen-image"],
  "excluded_note": "ornith is in this list because Ornith is derived from Qwen (the owner's ruling of 2026-12-19).",
  "not_named": ["Qwen", "Hy4", "HY-4", "Hunyuan", "Ling-3", "DeepSeek", "Ornith", "Swift 1.5", "Swift-1.5", "the Coder"],
@@ -50,7 +62,8 @@
    "^test-trust\\.json$",
    "^strata-(control|terminal)-",
    "^strata-inkling-",
-   "^strata-nemochonk-"
+   "^strata-nemochonk-",
+   "^strata-cascade3-"
   ]
  }
 }

@@ -248,7 +248,7 @@ class TrainFile(Scratch):
         self.assertEqual(t["release"], {"repository": "kingdonb/Strata", "rolling_tag": "wolf"})
         self.assertEqual(t["rolling_url"], ROLLING)
         self.assertEqual(t["public_key"], "tools/packaging/fork/wolf-feed-key.pub.json")
-        self.assertEqual(t["feed"]["shapes"], ["inkling2", "nemochonk"])
+        self.assertEqual(t["feed"]["shapes"], ["inkling2", "nemochonk", "cascade3"])
         self.assertEqual((t["feed"]["main_engine"], t["feed"]["drafters"], t["feed"]["mac_engines"]), (False, False, True))
         self.assertEqual(t["max_n"], 499)
         self.assertEqual(fr.train_names(), ["wolf"])                                # wolf.policy.json is the train's second file, not a train
@@ -258,7 +258,7 @@ class TrainFile(Scratch):
         self.assertEqual(raw, (REPO / self.train["policy"]).read_bytes())
         self.assertEqual({f["shape"] for f in policy["families"]}, set(self.train["feed"]["shapes"]))
         self.assertEqual({f["title"]: f["maker"] for f in policy["families"]},
-                         {"Inkling-2-Mini": "Thinking Machines", "NemoChonk-Nano-95B-A7B": "Mistral AI"})
+                         {"Inkling-2-Mini": "Thinking Machines", "NemoChonk-Nano-95B-A7B": "Mistral AI", "Nemotron-Labs-Cascade-3-30B-A3B": "NVIDIA"})
         with self.assertRaises(SystemExit) as stop:                                  # a feed with engines for one shape and a Terminal that offers two
             fr.load_policy({**self.train, "feed": {**self.train["feed"], "shapes": ["inkling2"]}})
         self.assertIn("the two files must agree", str(stop.exception))
@@ -1101,7 +1101,7 @@ class Carry(Scratch):
         self.assertIn(OLD_RELEASE + "strata-inkling-0.9.9-linux-x86_64-cuda-cuda13.tar.gz", urls)                     # absolute: as upstream wrote it
         self.assertEqual(sorted(done["shapes"]), sorted(u.rsplit("/", 1)[1] for u in urls))
         self.assertEqual((done["engine"], done["drafters"], done["skipped"]), ([], [], []))
-        self.assertEqual(done["carried"], {"inkling2": 3, "nemochonk": 3})
+        self.assertEqual(done["carried"], {"inkling2": 3, "nemochonk": 3, "cascade3": 0})
         self.assertEqual(done["left_out"], {"engine": 3, "drafters": 2, "shapes": {"hy4": 3, "ling32": 3, "q4_lite": 3}, "members": ["control", "dsv41"]})
         self.assertEqual((done["train"], done["upstream_sequence"]), ("wolf", 160))
         original = {e["url"].rsplit("/", 1)[-1]: e for e in upstream_document()["shape_engines"]["packages"]}

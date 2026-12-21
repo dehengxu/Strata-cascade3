@@ -21,7 +21,7 @@ class TestCascade3Control(unittest.TestCase):
         self.assertEqual(len(sha), 64)
         self.assertEqual(sha, "7078e81d36ad1aa97a2ae45118bafc42b06de1417c5dbf21fd0acae4960d6b09")
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
-        self.assertFalse(data["released"])
+        self.assertTrue(data["released"])
         self.assertIn(F.HF_REPO, data["sources"][0]["base"])
 
     def test_path_detection(self):

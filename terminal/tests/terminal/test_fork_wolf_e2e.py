@@ -75,7 +75,7 @@ LEFT_OUT_NAMES = ("Qwen", "Hy4", "HY-4", "Hunyuan", "DeepSeek", "Ornith")
 #: what a setup that names no model is told, and what every refusal ends with
 NAME_THE_MODEL = ("name the model to set up: --family and --model. The Wolf release of Strata offers only Inkling-2-Mini (Thinking Machines) and "
                   "NemoChonk-Nano-95B-A7B (Mistral AI)")
-ONLY = "It offers only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)."
+ONLY = "It offers only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)."
 
 
 def make_copy(dst: Path) -> Path:
@@ -746,7 +746,7 @@ class WolfEndToEnd(unittest.TestCase):
         for name, c in configs.items():
             self.assertEqual(c["file"], c["reason"], name)                           # the config as a file on the disk is judged the same
             if c["reason"]:
-                self.assertIn("This is the Wolf release, which runs only Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI)", c["said"], name)
+                self.assertIn("This is the Wolf release, which runs only Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA)", c["said"], name)
                 self.assertNotIn("DeepSeek", c["said"], name)
 
     def test_the_download_guard_on_real_addresses_of_both_kinds(self):
@@ -901,7 +901,7 @@ class WolfEndToEnd(unittest.TestCase):
         told = answers[1]["instructions"]
         self.assertEqual(told, self.terminal["instructions"])
         self.assertTrue(told.startswith("This is the Wolf release of Strata. It runs these AI models locally on this computer's GPU and RAM, and no others: "
-                                        "Inkling-2-Mini (Thinking Machines) and NemoChonk-Nano-95B-A7B (Mistral AI). "), told)
+                                        "Inkling-2-Mini (Thinking Machines), NemoChonk-Nano-95B-A7B (Mistral AI) and Nemotron-Labs-Cascade-3-30B-A3B (NVIDIA). "), told)
         tools = {tool["name"]: tool for tool in answers[2]["tools"]}
         self.assertGreater(len(tools), 8)
         sizes = [size for family in (INKLING, NEMOCHONK) for size in self.terminal["sizes"][family]]
@@ -977,7 +977,7 @@ class WolfEndToEnd(unittest.TestCase):
         self.assertEqual((reads["channel"], reads["trusted"]), ("wolf", sorted([UPSTREAM_KEY, self.key["key_id"]])))
         got = reads["feeds"][str(self.release)]
         self.assertEqual(got, {"ok": True, "key_id": self.key["key_id"], "sequence": self.sequence, "channel": "wolf", "engines": 0, "drafters": 0, "models": 0,
-                               "shapes": ["inkling2", "nemochonk"], "control": ["linux-x86_64", "macos-arm64"]})
+                               "shapes": ["inkling2", "nemochonk", "cascade3"], "control": ["linux-x86_64", "macos-arm64"]})
         stable = reads["feeds"][str(self.stable)]
         self.assertFalse(stable["ok"])
         self.assertIn("the feed is for the 'stable' channel, this PC follows 'wolf'", stable["why"])
