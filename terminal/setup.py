@@ -15830,6 +15830,10 @@ def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok(f"model file: {pack_path}")
 
     step(6, "preparing the model for Strata")
+    tok_dir = model_dir / "serve_tokenizer"
+    if not (tok_dir / "vocab.json").is_file():
+        import cascade3_tokenizer
+        cascade3_tokenizer.convert_files(model_dir / "tokenizer.json", model_dir / "chat_template.jinja", tok_dir)
     ctx = int(getattr(a, "context", None) or cascade3_family.DEFAULT_CONTEXT)
     ctx = max(4096, min(ctx, cascade3_family.MAX_CONTEXT))
     cfg = {
@@ -15840,6 +15844,7 @@ def install_cascade3(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         "backend": "cuda",
         "exe": f"component:{cascade3_family.COMPONENT}",
         "args": cascade3_fit.engine_args(str(pack_path), backend="cuda", ctx=ctx, slots=1),
+        "tokenizer": str(tok_dir),
         "tokenizer_dir": str(model_dir),
         "port": int(port or 8080),
         "host": "127.0.0.1",

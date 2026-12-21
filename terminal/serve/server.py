@@ -10166,7 +10166,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
-    if not is_hy4 and not is_ink and not is_ling and not is_nemo:
+    is_c3 = cascade3_kind.is_cascade3(cfg)              # Cascade-3 (tools/cascade3_tokenizer.py)
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_c3:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
@@ -10186,7 +10187,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     try:
-        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
+        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "cascade3_tokenizer" if is_c3 else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
     # 1. Direct Python Section 0 read from `.strata`
