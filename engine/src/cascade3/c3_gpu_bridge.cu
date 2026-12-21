@@ -119,6 +119,27 @@ int c3_gpu_bridge_reset_slot(C3GpuBridge engine, int slot, void* stream) {
     return static_cast<int>(impl(engine).reset_slot(slot, static_cast<cudaStream_t>(stream)));
 }
 
+int c3_gpu_bridge_save_slot_states(C3GpuBridge engine, int slot, void* dst_conv, void* dst_ssm,
+                                   void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(impl(engine).save_slot_states(
+        slot, static_cast<float*>(dst_conv), static_cast<float*>(dst_ssm),
+        static_cast<cudaStream_t>(stream)));
+}
+
+int c3_gpu_bridge_restore_slot_states(C3GpuBridge engine, int slot, const void* src_conv,
+                                      const void* src_ssm, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return static_cast<int>(impl(engine).restore_slot_states(
+        slot, static_cast<const float*>(src_conv), static_cast<const float*>(src_ssm),
+        static_cast<cudaStream_t>(stream)));
+}
+
+void c3_gpu_bridge_set_kv_pos(C3GpuBridge engine, int slot, int pos) {
+    if (engine == nullptr) return;
+    impl(engine).set_kv_pos(slot, pos);
+}
+
 int c3_gpu_bridge_decode_step(C3GpuBridge engine, int slot, int token, int* out_token,
                               void* stream) {
     if (engine == nullptr) return cudaErrorInvalidValue;

@@ -80,6 +80,13 @@ endif()
 add_executable(c3_e2e_test c3_e2e_test.cpp)
 target_include_directories(c3_e2e_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The prompt-prefix checkpoint test: the hit/miss decision logic, the Mamba-2 snapshot/restore
+# equivalence (continuing from a saved layer snapshot == a full fresh run, bitwise), and the
+# attention position-boundary equivalence (the stale KV a previous generation left behind is
+# never read).  CPU only, like everything in this tree.
+add_executable(c3_prefix_cache_test c3_prefix_cache_test.cpp)
+target_include_directories(c3_prefix_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # The real-weights parity check: a real checkpoint's BF16 shards + Step 1 reference .npy files in, a
 # per-layer hidden-state and logits comparison out.  A tool, not a test: it needs files on disk (no
 # model and no references exist in CI), so it registers no ctest entry and the eight tests above stay
@@ -128,4 +135,5 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME c3_config_test COMMAND c3_config_test)
   add_test(NAME c3_e2e_test COMMAND c3_e2e_test)
+  add_test(NAME c3_prefix_cache_test COMMAND c3_prefix_cache_test)
 endif()
