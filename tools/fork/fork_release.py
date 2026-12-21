@@ -1105,6 +1105,8 @@ def audit(release: Path, train: dict, pub: Path, upstream_feed: Path, *, n: int 
     # a relative address, so an engine entry of this feed must be one of them
     theirs = [({k: v for k, v in u.items() if k != "url"}, str(u.get("url") or "").rsplit("/", 1)[-1], str(u.get("url") or ""))
               for u in _packages(upstream_doc, "shape_engines") if isinstance(u, dict)]
+    fork_shapes = set(train["feed"].get("fork_shapes") or ())
+    fork_named = set()
     for e in engines:
         label = f"{e.get('shape')} {e.get('platform')} {e.get('backend')} {e.get('variant') or ''}".strip() if isinstance(e, dict) else repr(e)
         if not isinstance(e, dict) or e.get("shape") not in shapes:
@@ -1112,6 +1114,12 @@ def audit(release: Path, train: dict, pub: Path, upstream_feed: Path, *, n: int 
                 else f"the feed lists a shape engine that is not an object: {label}")
             continue
         url = str(e.get("url") or "")
+        if e.get("shape") in fork_shapes:
+            if "/" in url or not url.startswith("strata-"):
+                say(f"the fork engine {label} is at {url!r}: expected a flat release asset name")
+            else:
+                fork_named.add(url)
+            continue
         parsed = urllib.parse.urlparse(url)
         parts = parsed.path.split("/")
         if parsed.scheme != "https" or parsed.hostname != "github.com" or len(parts) < 7 or parts[3:5] != ["releases", "download"]:
@@ -1140,6 +1148,8 @@ def audit(release: Path, train: dict, pub: Path, upstream_feed: Path, *, n: int 
         say(f"the feed has a Control for {platform}, which is not a system the {name} train builds")
     for platform in sorted(have):
         for shape in shapes:
+            if shape in fork_shapes:
+                continue
             if not any(isinstance(e, dict) and e.get("shape") == shape and e.get("platform") == platform for e in engines):
                 say(f"the feed has a Control for {platform} and no {shape} engine for it: that system would be offered a model that cannot run")
     for member in sorted(set(doc) - FEED_HEADER):
@@ -1179,7 +1189,7 @@ def audit(release: Path, train: dict, pub: Path, upstream_feed: Path, *, n: int 
         want = sorted([str(c.get("platform")), str(version), url, str(c.get("sha256")), str(c.get("size"))] for url, c in named.items())
         if sorted(rows) != want:
             say(f"{MANIFEST_NAME} does not list the feed's Control packages line for line (platform, version, file, SHA-256, size)")
-    expected = {FEED_NAME, SIG_NAME, MANIFEST_NAME, *INSTALLERS, *named}
+    expected = {FEED_NAME, SIG_NAME, MANIFEST_NAME, *INSTALLERS, *named, *fork_named}
     for path in sorted(release.iterdir()):
         if path.name.startswith("strata-") and path.name not in expected:
             say(f"{path.name} is in {release} and the feed does not name it: remove it, or it is published beside the release")
