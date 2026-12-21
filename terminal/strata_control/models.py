@@ -173,6 +173,8 @@ def context_flags(arch) -> tuple[str, ...]:
         return ("--ctx",)
     if arch == "nemochonk":
         return ("--ctx", "--max-context")          # both engines write --ctx (ncx for our packs, the PR #10138 engine for GGUF); --max-context is what an earlier build of this lane wrote
+    if arch == "nemotron_h_moe":
+        return ("--ctx",)
     if arch == "qwen4exp_q4_lite":
         return ("--max-ctx", "--max-context", "--ctx")
     return ("--max-context",)

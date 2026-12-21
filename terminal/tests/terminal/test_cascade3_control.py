@@ -49,6 +49,18 @@ class TestCascade3Control(unittest.TestCase):
             ],
         )
 
+    def test_shape_engine_and_serve_kind(self):
+        from strata_control import shape_engine
+        from serve import cascade3_kind
+        self.assertIn("cascade3", shape_engine.CUSTOM_SHAPES)
+        self.assertEqual(shape_engine.component_id("cascade3"), "strata-cascade3")
+        self.assertTrue(shape_engine.exe_name("cascade3").startswith("strata-cascade3"))
+        self.assertEqual(
+            cascade3_kind.engine_args({"args": ["--pack", "/m/x.c3q", "--ctx", "4096"]}),
+            ["--serve", "--pack", "/m/x.c3q", "--ctx", "4096"],
+        )
+        self.assertEqual(cascade3_kind.sampling_keys({"temperature": 0.7}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

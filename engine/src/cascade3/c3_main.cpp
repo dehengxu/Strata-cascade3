@@ -292,6 +292,9 @@ Args parse_args(int argc, char** argv) {
         if (name == "--help" || name == "-h") {
             usage();
             std::exit(0);
+        } else if (name == "--version") {
+            std::printf("strata-cascade3 0.1.88\n");
+            std::exit(0);
         } else if (name == "--model-dir") {
             a.model_dir = value(name);
         } else if (name == "--pack") {
