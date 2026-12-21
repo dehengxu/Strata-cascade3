@@ -2225,7 +2225,7 @@ class BakedCopy(unittest.TestCase):
     def test_4_setups_own_choices_and_installers_are_guarded(self):
         calls, wrapped = self.program["calls"], self.program["wrapped"]
         for name in ("main", "say", "menu_families", "feed_models_setup", "setup_images", "inkling_fetch_dflash2", "mac_setup", "intel_control_setup", "prepare_pack_only",
-                     "mac_control_setup", "sycl_setup", "install_own_path", "install_hy4_flash", "install_ling32_air", "install_qwen4", "install_inkling2", "install_nemochonk",
+                     "mac_control_setup", "sycl_setup", "install_own_path", "install_hy4_flash", "install_ling32_air", "install_qwen4", "install_inkling2", "install_nemochonk", "install_cascade3",
                      "model_fit_label", "confirm_risk", "ok", "warn"):
             self.assertIn(name, wrapped)
         # where setup chooses a family by itself (a PC's menu, the Mac's Terminal setup) it asks for a name instead, and stops as upstream stops a setup:
