@@ -77,6 +77,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def sampling_keys(sampling: dict | None = None) -> str:
-    """CUDA decode on ``strata-cascade3`` is greedy-only today; emit no sampling keys."""
-    del sampling
-    return ""
+    """Format GEN sampling keys supported by ``strata-cascade3`` (temperature, top_p, top_k, seed)."""
+    if not isinstance(sampling, dict):
+        return ""
+    keys = ""
+    t = sampling.get("temperature")
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0:
+        keys += f" temperature={float(t):g}"
+        tp = sampling.get("top_p")
+        if isinstance(tp, (int, float)) and not isinstance(tp, bool) and 0.0 < float(tp) < 1.0:
+            keys += f" top_p={float(tp):g}"
+        tk = sampling.get("top_k")
+        if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
+            keys += f" top_k={tk}"
+    seed = sampling.get("seed")
+    if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
+        keys += f" seed={seed}"
+    return keys

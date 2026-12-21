@@ -63,7 +63,11 @@ class TestCascade3Control(unittest.TestCase):
             cascade3_kind.engine_args({"args": ["--serve", "--pack", "/m/x.c3q"]}),
             ["--pack", "/m/x.c3q"],                            # a config that stores it: not doubled on the command line
         )
-        self.assertEqual(cascade3_kind.sampling_keys({"temperature": 0.7}), "")
+        self.assertEqual(cascade3_kind.sampling_keys({"temperature": 0.0}), "")
+        self.assertEqual(
+            cascade3_kind.sampling_keys({"temperature": 0.6, "top_p": 0.95, "top_k": 40, "seed": 7}),
+            " temperature=0.6 top_p=0.95 top_k=40 seed=7",
+        )
 
 
 if __name__ == "__main__":

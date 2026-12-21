@@ -176,6 +176,8 @@ int c3_gpu_bridge_debug_read_states(C3GpuBridge engine, int slot, float* conv_ho
     if (engine == nullptr) return cudaErrorInvalidValue;
     return static_cast<int>(impl(engine).debug_read_states(
         slot, conv_host, ssm_host, static_cast<cudaStream_t>(stream)));
+}
+
 int c3_gpu_bridge_decode_step_sample(C3GpuBridge engine, int slot, int token, void* stream) {
     if (engine == nullptr) return cudaErrorInvalidValue;
     int unused = 0;  // the sampled path carries no pick out; the caller samples on the host
