@@ -600,7 +600,8 @@ cudaError_t C3GpuEngine::reset_slot(int slot, cudaStream_t stream) {
     return cudaSuccess;
 }
 
-cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaStream_t stream) {
+cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaStream_t stream,
+                                    bool need_logits) {
     using D = C3Mamba2Dims;
     using A = C3AttnDims;
     using E = C3MoeDims;
@@ -759,6 +760,12 @@ cudaError_t C3GpuEngine::decode_step(int slot, int token, int* out_token, cudaSt
         }
         }
         C3_GPU_CUDA_CHECK(c3_gpu_launch_residual_add(d_x_, d_m_out_, d_model, stream));
+    }
+
+    if (!need_logits) {
+        *out_token = 0;
+        kv_pos_[(size_t)slot] = pos + 1;
+        return cudaSuccess;
     }
 
     // The final norm_f, then the lm_head GEMV and the greedy argmax; the token comes back.

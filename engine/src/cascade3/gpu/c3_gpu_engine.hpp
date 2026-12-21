@@ -446,7 +446,10 @@ public:
     cudaError_t reset_slot(int slot, cudaStream_t stream);
 
     // The one entry point a serving loop calls.  See the class comment.
-    cudaError_t decode_step(int slot, int token, int* out_token, cudaStream_t stream);
+    // When need_logits is false (prompt prefill tokens 0..N-2), skips final_norm, lm_head, argmax,
+    // and the D2H sync, advancing Mamba-2 state and KV planes only.
+    cudaError_t decode_step(int slot, int token, int* out_token, cudaStream_t stream,
+                            bool need_logits = true);
 
     // What init allocated (the plan check's numbers).
     size_t vram_bytes_allocated() const { return vram_bytes_; }
