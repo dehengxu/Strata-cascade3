@@ -63,3 +63,18 @@ def default_serve_flags(cfg: dict | None = None) -> dict:
         "vision": False,
         "drafter": False,
     }
+
+
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    """Return the engine CLI arguments for a Cascade-3 run config."""
+    del exe, announce
+    raw = list(cfg.get("args") or [])
+    if "--serve" not in raw:
+        raw.insert(0, "--serve")
+    return [str(a) for a in raw]
+
+
+def sampling_keys(sampling: dict | None = None) -> str:
+    """CUDA decode on ``strata-cascade3`` is greedy-only today; emit no sampling keys."""
+    del sampling
+    return ""

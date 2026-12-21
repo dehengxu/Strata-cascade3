@@ -374,6 +374,7 @@ from serve import ling32_dialect  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
+from serve import cascade3_kind  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -4119,6 +4120,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return ling32_kind.engine_args(cfg, exe, announce=announce)
     if nemochonk_kind.is_nemochonk(cfg):         # the NemoChonk-Nano-95B-A7B engine takes its own flags (serve/nemochonk_kind.py)
         return nemochonk_kind.engine_args(cfg, exe, announce=announce)
+    if cascade3_kind.is_cascade3(cfg):           # the Cascade-3 engine takes its own flags (serve/cascade3_kind.py)
+        return cascade3_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
